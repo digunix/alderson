@@ -1,5 +1,7 @@
 # Alderson
 
+> **Research Preview:** Alderson is an early open-source preview provided as-is under the Apache-2.0 license. Validate in shadow or monitoring mode before enabling inline blocking (`auto_block`) on production traffic, and deploy as one layer within a defense-in-depth security stack. Interfaces, alert schemas, and model artifacts may change between preview releases.
+
 **Alderson** is an open-source, self-hosted streaming security sidecar built in **Rust** (`aldersond`) and **ONNX Runtime** for inline HTTP/WAF inspection, Cloud/IAM audit triage, Host/OS event correlation, and AI-agent tool telemetry.
 
 - **Fast on CPU (Zero GPU):** `~1.6 ms` p50 / `~3.2 ms` p99 end-to-end latency per event (`B=1`), scaling to `2,000+ events/sec` on 8 CPU workers.
