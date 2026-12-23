@@ -33,14 +33,14 @@
 
 ```bash
 pip install huggingface-hub
-hf download divergentlabsxyz/alderson --include "onnx/*" --local-dir ./models/alderson
+hf download divergentlabs/alderson --include "onnx/*" --local-dir ./models/alderson
 ```
 
 Or using the included Python helper:
 
 ```bash
 pip install ./python
-alderson-pull --repo divergentlabsxyz/alderson --out ./models/alderson
+alderson-pull --repo divergentlabs/alderson --out ./models/alderson
 ```
 
 ### 2. Run the Native Rust Sidecar (`aldersond`)
