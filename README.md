@@ -6,7 +6,7 @@ Alderson is a self-hosted streaming telemetry classifier and Envoy authorization
 
 On the [SOCBench Detection](https://socbench.org) benchmark, Alderson reaches 99.6% balanced accuracy, defined as (TPR + TNR) / 2. It flags none of the benign SOCBench units. Across live multi-surface traffic, it reaches 91.4% balanced accuracy. Its false positive rate on benign entities stays at 0%.
 
-Single requests finish in 1.61 ms at p50 on CPU. With multi-worker CPU execution, `aldersond` sustains 2,189 events per second. The stripped Rust binary is 5.5 MB. Each tracked entity takes 2 KB of memory.
+Single requests finish in 1.61 ms at p50 on CPU. With multi-worker CPU execution, `aldersond` sustains 2,189 events per second. The stripped Rust binary is 7.9 MB. Each tracked entity takes 2 KB of memory.
 
 Alderson connects to Envoy over v3 gRPC or HTTP external authorization. It exports OCSF v1.x Detection Findings and Prometheus metrics.
 
@@ -48,7 +48,7 @@ In single-event auto-block checks, Alderson produced zero false positives across
                               │      ├─ 4. Entity state step (state_step.onnx, 2 KB/entity)
                               │      └─ 5. Tenant calibration, evidence & OCSF/Prometheus
                               ▼
-             200 OK / 403 Block  +  OCSF JSON (class_uid=2004)  +  /metrics
+             200 OK / 403 Block  +  OCSF JSON  +  Webhooks / JSONL  +  /metrics
 ```
 
 ## Quickstart
@@ -117,8 +117,49 @@ docker compose -f deploy/docker-compose.yml up --build
 | `/v1/envoy/ext_authz` | POST HTTP | Envoy HTTP external authorization (200 or 403) |
 | `envoy.service.auth.v3.Authorization/Check` | gRPC :50051 | Native Envoy v3 external authorization over HTTP/2 |
 | `/v1/feedback` | POST HTTP/JSON | Record analyst false-positive or true-positive feedback |
+| `/v1/hooks` | GET HTTP/JSON | List configured hooks (secrets redacted) and delivery counts |
+| `/v1/hooks/test` | POST HTTP/JSON | Send a synthetic test alert through configured hooks |
 | `/healthz` | GET HTTP/JSON | Health status, active entities, state memory, and latency |
-| `/metrics` | GET Prometheus | Decision counters, entity gauge, latency, and feedback stats |
+| `/metrics` | GET Prometheus | Decision counters, hook delivery stats, latency, and feedback |
+
+## Alert hooks
+
+Decisions flow through a bounded async dispatcher so slow receivers never stall inline proxy checks. Built-in sinks support HTTP webhooks and newline-delimited JSON files for log shippers such as Fluent Bit or Vector.
+
+Webhook payloads can be formatted as OCSF Detection Findings, raw decisions, Slack messages, or PagerDuty Events v2 triggers. When a signing secret is set, each delivery includes an HMAC-SHA256 signature header over the timestamp and body. Transient network errors and 5xx responses retry with exponential backoff, and per-entity cooldowns suppress repeat floods.
+
+Start the Rust or Python sidecar with a webhook or JSONL sink from the command line:
+
+```bash
+./rust/aldersond/target/release/aldersond \
+  --bundle ./models/alderson/onnx \
+  --webhook-url https://hooks.slack.com/services/T000/B000/XXXX \
+  --webhook-format slack \
+  --webhook-cooldown-sec 60 \
+  --jsonl-output /var/log/alderson/alerts.jsonl
+```
+
+For multiple sinks with custom headers, environment variable substitution, and per-tenant or per-surface filters, pass a JSON config file modeled on `deploy/hooks.example.json`:
+
+```bash
+./rust/aldersond/target/release/aldersond \
+  --bundle ./models/alderson/onnx \
+  --hooks-config ./deploy/hooks.example.json
+```
+
+Verify connectivity at any time without triggering real traffic:
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/v1/hooks/test \
+  -H "Content-Type: application/json" \
+  -d '{"tenant_id": "acme"}'
+```
+
+In Python, you can also attach an in-process callback directly to the sidecar:
+
+```python
+sidecar.add_hook(lambda dec: print(dec.tier, dec.entity_id, dec.surface))
+```
 
 ## Python runtime
 

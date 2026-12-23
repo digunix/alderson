@@ -1,0 +1,35 @@
+{
+  "queue_capacity": 1024,
+  "hooks": [
+    {
+      "name": "siem-ocsf",
+      "type": "webhook",
+      "url": "https://siem.example.com/ingest/ocsf",
+      "format": "ocsf",
+      "tiers": ["auto_block", "incident_page"],
+      "headers": {
+        "Authorization": "Bearer ${SIEM_API_TOKEN}"
+      },
+      "secret": "${ALDERSON_WEBHOOK_SECRET}",
+      "timeout_ms": 3000,
+      "max_retries": 2,
+      "cooldown_sec": 30
+    },
+    {
+      "name": "slack-secops",
+      "type": "webhook",
+      "url": "${SLACK_WEBHOOK_URL}",
+      "format": "slack",
+      "tiers": ["auto_block", "incident_page"],
+      "surfaces": ["http_waf", "cloud_iam"],
+      "cooldown_sec": 60
+    },
+    {
+      "name": "audit-jsonl",
+      "type": "jsonl",
+      "path": "/var/log/alderson/alerts.jsonl",
+      "format": "ocsf",
+      "tiers": ["auto_block", "incident_page", "verify"]
+    }
+  ]
+}

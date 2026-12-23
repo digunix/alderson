@@ -17,6 +17,7 @@ jobs:
         working-directory: rust/aldersond
         run: |
           cargo clippy --all-targets -- -D warnings
+          cargo test
           cargo build --release
 
   python-runtime:

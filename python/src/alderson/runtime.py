@@ -39,6 +39,7 @@ from alderson.features import (
     detect_surface,
     extract_target_id,
 )
+from alderson.hooks import AlertHook, CallbackHook, HookConfig, HookDispatcher
 from alderson.syntax_verifier import verify_http_syntax
 
 STAGE_NAMES: tuple[str, ...] = (
@@ -87,6 +88,9 @@ class AldersonConfig:
     enable_feedback_controller: bool = True
     feedback_max_shift: float = 0.75
     max_tenants: int = 1_024
+    hooks: list[HookConfig] = field(default_factory=list)
+    hooks_config_path: str | None = None
+    hook_queue_capacity: int = 1024
 
 
 @dataclass
@@ -540,8 +544,35 @@ class AldersonSidecar:
         self.feedback_tp_total: int = 0
         self._latency_ring: deque[float] = deque(maxlen=1024)
 
+        if cfg.hooks_config_path:
+            self.hooks = HookDispatcher.from_file(cfg.hooks_config_path)
+            for hcfg in cfg.hooks:
+                self.hooks.add_config(hcfg)
+        else:
+            self.hooks = HookDispatcher(cfg.hooks, queue_capacity=cfg.hook_queue_capacity)
+
         if cfg.load_snapshot_path and Path(cfg.load_snapshot_path).exists():
             self.load_snapshot(cfg.load_snapshot_path)
+
+    def add_hook(self, hook: AlertHook | Any) -> None:
+        """Register a custom AlertHook instance or callable(decision) hook."""
+        self.hooks.add_hook(hook)
+
+    def add_hook_config(self, cfg: HookConfig) -> None:
+        """Register an additional built-in webhook or JSONL sink at runtime."""
+        self.hooks.add_config(cfg)
+
+    def hooks_status(self) -> dict[str, object]:
+        return self.hooks.status()
+
+    def emit_test_hook(self, hook_name: str | None = None, tenant_id: str = "default") -> dict[str, object]:
+        return self.hooks.emit_test(hook_name=hook_name, tenant_id=tenant_id)
+
+    def flush_hooks(self, timeout: float = 5.0) -> None:
+        self.hooks.flush(timeout=timeout)
+
+    def close(self) -> None:
+        self.hooks.close()
 
     def _create_tenant(self, tenant_id: str) -> _TenantRuntimeState:
         head_shape = (self.engine.num_heads, self.engine.head_state_dim)
@@ -987,7 +1018,10 @@ class AldersonSidecar:
 
             self.total_events += N
             self.total_time_sec += elapsed_sec
-            return decisions
+
+        for dec in decisions:
+            self.hooks.emit(dec)
+        return decisions
 
     def score_event(self, raw_text: str, meta: EventContextMeta | None = None) -> AldersonDecision:
         return self.score_batch([(raw_text, meta or EventContextMeta())])[0]
@@ -1187,6 +1221,7 @@ class AldersonSidecar:
                 "p50_latency_ms": round(float(np.median(lats)), 3) if lats else 0.0,
                 "p99_latency_ms": round(float(np.percentile(lats, 99)), 3) if lats else 0.0,
                 "tier_counts": dict(self.tier_counts),
+                "hooks": self.hooks.summary_counts(),
             }
 
     def prometheus_metrics(self) -> str:
@@ -1211,6 +1246,7 @@ class AldersonSidecar:
         ]
         for tier, cnt in self.tier_counts.items():
             lines.append(f'alderson_decisions_total{{tier="{tier}"}} {cnt}')
+        lines.extend(self.hooks.prometheus_lines())
         return "\n".join(lines) + "\n"
 
 
@@ -1255,6 +1291,8 @@ def create_http_server(
         def do_GET(self) -> None:
             if self.path == "/healthz":
                 self._send_json(200, sidecar.health())
+            elif self.path == "/v1/hooks":
+                self._send_json(200, sidecar.hooks_status())
             elif self.path == "/metrics":
                 body = sidecar.prometheus_metrics().encode("utf-8")
                 self.send_response(200)
@@ -1306,6 +1344,12 @@ def create_http_server(
                     template_key=str(obj["template_key"]) if obj.get("template_key") else None,
                 )
                 self._send_json(200, res)
+            elif self.path == "/v1/hooks/test":
+                res = sidecar.emit_test_hook(
+                    hook_name=str(obj["hook"]) if obj.get("hook") else None,
+                    tenant_id=str(obj.get("tenant_id", "default")),
+                )
+                self._send_json(200, res)
             else:
                 self._send_json(404, {"error": "not_found"})
 
@@ -1320,7 +1364,39 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--shadow-warmup", type=int, default=0)
+    parser.add_argument("--hooks-config", default=None, help="JSON file configuring alert hooks")
+    parser.add_argument("--webhook-url", action="append", default=[], help="Webhook URL for alert dispatch (repeatable)")
+    parser.add_argument("--webhook-secret", default=None, help="HMAC-SHA256 signing secret for --webhook-url")
+    parser.add_argument("--webhook-format", default="ocsf", choices=["ocsf", "decision", "slack", "pagerduty"])
+    parser.add_argument("--webhook-tiers", default="auto_block,incident_page")
+    parser.add_argument("--webhook-cooldown-sec", type=float, default=0.0)
+    parser.add_argument("--jsonl-output", default=None, help="Append JSONL alerts to a file path, stdout, or stderr")
     args = parser.parse_args()
+
+    cli_tiers = tuple(t.strip() for t in args.webhook_tiers.split(",") if t.strip())
+    cli_hooks: list[HookConfig] = []
+    for idx, url in enumerate(args.webhook_url, 1):
+        cli_hooks.append(
+            HookConfig(
+                name=f"cli-webhook-{idx}",
+                kind="webhook",
+                url=url,
+                format=args.webhook_format,
+                tiers=cli_tiers,
+                secret=args.webhook_secret,
+                cooldown_sec=args.webhook_cooldown_sec,
+            )
+        )
+    if args.jsonl_output:
+        cli_hooks.append(
+            HookConfig(
+                name="cli-jsonl",
+                kind="jsonl",
+                path=args.jsonl_output,
+                format=args.webhook_format,
+                tiers=cli_tiers,
+            )
+        )
 
     sc = AldersonSidecar(
         AldersonConfig(
@@ -1328,10 +1404,15 @@ def main() -> None:
             precision=args.precision,
             intra_op_threads=args.threads,
             shadow_warmup_events=args.shadow_warmup,
+            hooks=cli_hooks,
+            hooks_config_path=args.hooks_config,
         )
     )
     srv = create_http_server(sc, host=args.host, port=args.port)
-    print(f"Alderson ONNX Sidecar ({args.precision}) listening on http://{args.host}:{args.port}")
+    print(
+        f"Alderson ONNX Sidecar ({args.precision}, hooks={sc.hooks.summary_counts()['configured']}) "
+        f"listening on http://{args.host}:{args.port}"
+    )
     srv.serve_forever()
 
 

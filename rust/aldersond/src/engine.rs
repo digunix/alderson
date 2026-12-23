@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 
+use crate::hooks::HookDispatcher;
+
 pub const CONTEXT_FEATURE_DIM: usize = 40;
 pub const NUM_STAGES: usize = 8;
 pub const STAGE_NAMES: [&str; NUM_STAGES] = [
@@ -454,6 +456,7 @@ pub struct AldersonSidecar {
     pub feedback_fp: std::sync::atomic::AtomicU64,
     pub feedback_tp: std::sync::atomic::AtomicU64,
     latencies_ms: Mutex<VecDeque<f64>>,
+    hooks: Mutex<Option<Arc<HookDispatcher>>>,
 }
 
 fn sha256_path(path: &Path) -> Result<String> {
@@ -570,7 +573,26 @@ impl AldersonSidecar {
             feedback_fp: std::sync::atomic::AtomicU64::new(0),
             feedback_tp: std::sync::atomic::AtomicU64::new(0),
             latencies_ms: Mutex::new(VecDeque::with_capacity(1024)),
+            hooks: Mutex::new(None),
         })
+    }
+
+    pub fn attach_hooks(&self, dispatcher: Arc<HookDispatcher>) {
+        *self.hooks.lock().unwrap() = Some(dispatcher);
+    }
+
+    pub fn hooks_status_json(&self) -> serde_json::Value {
+        match self.hooks.lock().unwrap().as_ref() {
+            Some(d) => d.status_json(),
+            None => HookDispatcher::empty().status_json(),
+        }
+    }
+
+    pub fn emit_test_hook(&self, hook_name: Option<&str>, tenant_id: &str) -> serde_json::Value {
+        match self.hooks.lock().unwrap().as_ref() {
+            Some(d) => d.emit_test(hook_name, tenant_id),
+            None => serde_json::json!({"status": "no_hooks_configured", "dispatched_hooks": 0}),
+        }
     }
 
     fn pick_bucket(&self, max_tok_len: usize) -> usize {
@@ -964,7 +986,7 @@ impl AldersonSidecar {
             lats.push_back(latency_ms);
         }
 
-        Ok(ScoreDecision {
+        let decision = ScoreDecision {
             tenant_id: req.tenant_id.clone(),
             entity_id: req.entity_id.clone(),
             target_id,
@@ -981,7 +1003,11 @@ impl AldersonSidecar {
             active_stages,
             latency_ms,
             top_evidence,
-        })
+        };
+        if let Some(dispatcher) = self.hooks.lock().unwrap().as_ref() {
+            dispatcher.emit(&decision);
+        }
+        Ok(decision)
     }
 
     pub fn record_feedback(
@@ -1022,6 +1048,13 @@ impl AldersonSidecar {
         let ram_kb = ((active_entities + active_targets) * self.manifest.state_bytes_fp16) as f64 / 1024.0;
         let lats: Vec<f64> = self.latencies_ms.lock().unwrap().iter().copied().collect();
         let (p50, p99) = percentiles(&lats);
+        let (hooks_cfg, hooks_del, hooks_fail, hooks_drop, hooks_dedup) = self
+            .hooks
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|d| d.summary_counts())
+            .unwrap_or((0, 0, 0, 0, 0));
         serde_json::json!({
             "status": "ok",
             "schema_version": self.manifest.schema_version,
@@ -1039,12 +1072,19 @@ impl AldersonSidecar {
             "incident_pages": self.incident_pages.load(std::sync::atomic::Ordering::Relaxed),
             "p50_latency_ms": (p50 * 1000.0).round() / 1000.0,
             "p99_latency_ms": (p99 * 1000.0).round() / 1000.0,
+            "hooks": {
+                "configured": hooks_cfg,
+                "delivered": hooks_del,
+                "failed": hooks_fail,
+                "dropped": hooks_drop,
+                "deduped": hooks_dedup,
+            }
         })
     }
 
     pub fn prometheus_metrics(&self) -> String {
         let h = self.health_json();
-        format!(
+        let mut out = format!(
             "# HELP alderson_events_total Total events scored by Alderson sidecar\n\
              # TYPE alderson_events_total counter\n\
              alderson_events_total {}\n\
@@ -1069,7 +1109,11 @@ impl AldersonSidecar {
             h["incident_pages"],
             self.feedback_fp.load(std::sync::atomic::Ordering::Relaxed),
             self.feedback_tp.load(std::sync::atomic::Ordering::Relaxed),
-        )
+        );
+        if let Some(d) = self.hooks.lock().unwrap().as_ref() {
+            out.push_str(&d.prometheus_lines());
+        }
+        out
     }
 
     pub fn run_native_benchmark(self: &Arc<Self>, iters: usize) -> Result<serde_json::Value> {

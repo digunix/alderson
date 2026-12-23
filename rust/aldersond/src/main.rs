@@ -2,7 +2,9 @@
 
 mod engine;
 mod envoy_grpc;
+mod hooks;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,6 +21,7 @@ use serde::Deserialize;
 
 use crate::engine::{resolve_default_ort_dylib, AldersonSidecar, ScoreEventRequest};
 use crate::envoy_grpc::EnvoyAuthzService;
+use crate::hooks::{HookConfig, HookDispatcher, HookKind, PayloadFormat};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -53,6 +56,27 @@ struct Cli {
     /// Number of iterations for --bench
     #[arg(long, default_value_t = 120)]
     bench_iters: usize,
+    /// Optional JSON file configuring multiple alert hooks (webhooks, jsonl sinks)
+    #[arg(long)]
+    hooks_config: Option<PathBuf>,
+    /// Webhook URL to dispatch alert payloads to (repeatable)
+    #[arg(long = "webhook-url")]
+    webhook_urls: Vec<String>,
+    /// HMAC-SHA256 signing secret for --webhook-url
+    #[arg(long)]
+    webhook_secret: Option<String>,
+    /// Payload format for --webhook-url: ocsf, decision, slack, or pagerduty
+    #[arg(long, default_value = "ocsf")]
+    webhook_format: String,
+    /// Comma-separated tiers that trigger --webhook-url / --jsonl-output
+    #[arg(long, default_value = "auto_block,incident_page")]
+    webhook_tiers: String,
+    /// Per-entity deduplication cooldown in seconds for --webhook-url
+    #[arg(long, default_value_t = 0.0)]
+    webhook_cooldown_sec: f64,
+    /// Append newline-delimited alert JSON to a file path, stdout, or stderr
+    #[arg(long)]
+    jsonl_output: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -195,6 +219,26 @@ async fn envoy_http_authz(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct TestHookRequest {
+    #[serde(default)]
+    hook: Option<String>,
+    #[serde(default = "default_tenant")]
+    tenant_id: String,
+}
+
+async fn hooks_status(State(sc): State<Arc<AldersonSidecar>>) -> Json<serde_json::Value> {
+    Json(sc.hooks_status_json())
+}
+
+async fn hooks_test(
+    State(sc): State<Arc<AldersonSidecar>>,
+    body: Option<Json<TestHookRequest>>,
+) -> Json<serde_json::Value> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    Json(sc.emit_test_hook(req.hook.as_deref(), &req.tenant_id))
+}
+
 async fn feedback(
     State(sc): State<Arc<AldersonSidecar>>,
     Json(req): Json<FeedbackRequest>,
@@ -228,6 +272,61 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    let mut hook_configs: Vec<HookConfig> = Vec::new();
+    let mut queue_capacity: Option<usize> = None;
+    if let Some(ref cfg_path) = cli.hooks_config {
+        let loaded = HookDispatcher::load_file(cfg_path)?;
+        hook_configs.extend(loaded.hooks);
+        queue_capacity = loaded.queue_capacity;
+    }
+    let cli_tiers: Vec<String> = cli
+        .webhook_tiers
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let cli_fmt = PayloadFormat::parse(&cli.webhook_format)?;
+    for (idx, url) in cli.webhook_urls.iter().enumerate() {
+        hook_configs.push(HookConfig {
+            name: format!("cli-webhook-{}", idx + 1),
+            kind: HookKind::Webhook,
+            url: Some(url.clone()),
+            path: None,
+            format: cli_fmt,
+            tiers: cli_tiers.clone(),
+            surfaces: Vec::new(),
+            tenants: Vec::new(),
+            headers: HashMap::new(),
+            secret: cli.webhook_secret.clone(),
+            routing_key: None,
+            timeout_ms: 3000,
+            max_retries: 2,
+            cooldown_sec: cli.webhook_cooldown_sec,
+        });
+    }
+    if let Some(ref jsonl_path) = cli.jsonl_output {
+        hook_configs.push(HookConfig {
+            name: "cli-jsonl".to_string(),
+            kind: HookKind::Jsonl,
+            url: None,
+            path: Some(jsonl_path.clone()),
+            format: cli_fmt,
+            tiers: cli_tiers.clone(),
+            surfaces: Vec::new(),
+            tenants: Vec::new(),
+            headers: HashMap::new(),
+            secret: None,
+            routing_key: None,
+            timeout_ms: 3000,
+            max_retries: 0,
+            cooldown_sec: 0.0,
+        });
+    }
+    if !hook_configs.is_empty() {
+        let dispatcher = Arc::new(HookDispatcher::start(hook_configs, queue_capacity)?);
+        sidecar.attach_hooks(dispatcher);
+    }
+
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
@@ -235,6 +334,8 @@ async fn main() -> Result<()> {
         .route("/v1/score/batch", post(score_batch))
         .route("/v1/envoy/ext_authz", post(envoy_http_authz))
         .route("/v1/feedback", post(feedback))
+        .route("/v1/hooks", get(hooks_status))
+        .route("/v1/hooks/test", post(hooks_test))
         .with_state(Arc::clone(&sidecar));
 
     let http_addr = SocketAddr::from(([0, 0, 0, 0], cli.http_port));
@@ -242,8 +343,13 @@ async fn main() -> Result<()> {
     let grpc_svc = EnvoyAuthzService::new(Arc::clone(&sidecar));
 
     eprintln!(
-        "aldersond ({}, workers={}, threads={}) | HTTP={} | Envoy ext_authz gRPC={}",
-        cli.precision, cli.workers, cli.threads, http_addr, grpc_addr
+        "aldersond ({}, workers={}, threads={}, hooks={}) | HTTP={} | Envoy ext_authz gRPC={}",
+        cli.precision,
+        cli.workers,
+        cli.threads,
+        sidecar.hooks_status_json()["configured"],
+        http_addr,
+        grpc_addr
     );
 
     let http_listener = tokio::net::TcpListener::bind(http_addr).await?;
