@@ -1,0 +1,25 @@
+services:
+  aldersond:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.rust
+    volumes:
+      - ../models/alderson:/models:ro
+    ports:
+      - "8080:8080"
+      - "50051:50051"
+
+  upstream:
+    image: hashicorp/http-echo:1.0
+    args:
+      - "-text=upstream_ok"
+
+  envoy:
+    image: envoyproxy/envoy:v1.31-latest
+    depends_on:
+      - aldersond
+      - upstream
+    volumes:
+      - ./envoy.yaml:/etc/envoy/envoy.yaml:ro
+    ports:
+      - "10000:10000"

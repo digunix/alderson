@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-sidecar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Check & Build aldersond
+        working-directory: rust/aldersond
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo build --release
+
+  python-runtime:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install zero-PyTorch runtime & test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ./python pytest
+      - name: Run unit tests (strict zero-PyTorch check)
+        run: pytest -v tests/test_sidecar.py

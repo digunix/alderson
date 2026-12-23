@@ -1,0 +1,29 @@
+# Native Rust Alderson Sidecar (`aldersond`) — Envoy ext_authz gRPC + HTTP/OCSF/Prometheus
+FROM rust:1-bookworm AS builder
+
+WORKDIR /build
+COPY rust/aldersond/Cargo.toml rust/aldersond/Cargo.lock* ./
+COPY rust/aldersond/src ./src
+RUN cargo build --release
+
+FROM debian:bookworm-slim AS runtime
+
+ARG ORT_VERSION=1.22.0
+ARG TARGETARCH=amd64
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && ARCH=$( [ "$TARGETARCH" = "arm64" ] && echo "aarch64" || echo "x64" ) \
+    && curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-${ARCH}-${ORT_VERSION}.tgz" \
+       | tar -xz -C /tmp \
+    && cp /tmp/onnxruntime-linux-${ARCH}-${ORT_VERSION}/lib/libonnxruntime.so* /usr/local/lib/ \
+    && ldconfig \
+    && rm -rf /tmp/onnxruntime-* /var/lib/apt/lists/* \
+    && apt-get purge -y curl && apt-get autoremove -y
+
+WORKDIR /app
+COPY --from=builder /build/target/release/aldersond /usr/local/bin/aldersond
+
+ENV ORT_DYLIB_PATH=/usr/local/lib/libonnxruntime.so
+EXPOSE 8080 50051
+
+ENTRYPOINT ["/usr/local/bin/aldersond", "--bundle", "/models/onnx", "--precision", "default", "--threads", "2", "--workers", "2", "--http-port", "8080", "--grpc-port", "50051"]
