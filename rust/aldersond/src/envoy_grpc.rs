@@ -137,6 +137,7 @@ impl EnvoyAuthzService {
         Self { sidecar }
     }
 
+    #[allow(clippy::result_large_err)]
     async fn handle_check(&self, req: Request<CheckRequest>) -> Result<Response<CheckResponse>, Status> {
         let cr = req.into_inner();
         let attrs = cr.attributes.unwrap_or_default();

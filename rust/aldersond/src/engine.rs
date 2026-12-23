@@ -435,6 +435,8 @@ struct OrtWorker {
     step_sess: Session,
 }
 
+pub type StepStateOutputs = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
+
 pub struct AldersonSidecar {
     pub manifest: ModelManifest,
     pub precision: String,
@@ -627,7 +629,7 @@ impl AldersonSidecar {
         dt_t: Vec<f32>,
         state_prev: Vec<f32>,
         z_base_t: Vec<f32>,
-    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+    ) -> Result<StepStateOutputs> {
         let ctx_dim = self.manifest.ctx_dim;
         let d = self.manifest.embed_dim;
         let h = self.manifest.num_heads;
@@ -695,7 +697,7 @@ impl AldersonSidecar {
             let prev_err = slot.last_was_err;
             slot.last_ts = now_ts;
 
-            let mut f = vec![0.0f32; CONTEXT_FEATURE_DIM];
+            let mut f = [0.0f32; CONTEXT_FEATURE_DIM];
             f[..8].copy_from_slice(&syntax_flags);
 
             let is_denied = self.detectors.denied_re.is_match(&canon)
@@ -844,7 +846,7 @@ impl AldersonSidecar {
             (f[..self.manifest.ctx_dim].to_vec(), dt, a_st, t_st, t_dt, prior_hi, prev_ent_s, is_al, thr_off)
         };
 
-        let (u_vec, zb_vec, _bucket) = self.encode_batch_raw(&[canon.clone()])?;
+        let (u_vec, zb_vec, _bucket) = self.encode_batch_raw(std::slice::from_ref(&canon))?;
         let base_score = zb_vec[0];
 
         let mut u2 = Vec::with_capacity(u_vec.len() * 2);
