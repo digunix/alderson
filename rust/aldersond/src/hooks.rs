@@ -445,13 +445,15 @@ impl HookDispatcher {
                 "stats": slot.counters.snapshot(),
             }));
         }
-        let custom_slots = self.custom.lock().unwrap();
-        for slot in custom_slots.iter() {
-            hooks.push(serde_json::json!({
-                "name": slot.hook.name(),
-                "type": slot.hook.kind(),
-                "stats": slot.counters.snapshot(),
-            }));
+        {
+            let custom_slots = self.custom.lock().unwrap();
+            for slot in custom_slots.iter() {
+                hooks.push(serde_json::json!({
+                    "name": slot.hook.name(),
+                    "type": slot.hook.kind(),
+                    "stats": slot.counters.snapshot(),
+                }));
+            }
         }
         let (configured, delivered, failed, dropped, deduped) = self.summary_counts();
         serde_json::json!({
@@ -998,6 +1000,17 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&item.body).unwrap();
         assert_eq!(parsed["class_uid"], 2004);
         assert_eq!(parsed["action"], "auto_block");
+
+        // Regression test: status_json() and prometheus_lines() must never self-deadlock
+        let empty_status = HookDispatcher::empty().status_json();
+        assert_eq!(empty_status["configured"], 0);
+        let status = dispatcher.status_json();
+        assert_eq!(status["configured"], 2);
+        assert_eq!(status["totals"]["delivered"], 3);
+        assert_eq!(status["totals"]["deduped"], 1);
+        let prom = dispatcher.prometheus_lines();
+        assert!(prom.contains("alderson_hooks_configured 2"));
+        assert!(prom.contains("alderson_hook_deliveries_total{hook=\"siem-webhook\",status=\"delivered\"} 1"));
 
         let jsonl_lines = std::fs::read_to_string(&jsonl_path).unwrap();
         assert_eq!(jsonl_lines.lines().count(), 2);

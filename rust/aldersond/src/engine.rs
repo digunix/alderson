@@ -582,14 +582,16 @@ impl AldersonSidecar {
     }
 
     pub fn hooks_status_json(&self) -> serde_json::Value {
-        match self.hooks.lock().unwrap().as_ref() {
+        let dispatcher = self.hooks.lock().unwrap().clone();
+        match dispatcher {
             Some(d) => d.status_json(),
             None => HookDispatcher::empty().status_json(),
         }
     }
 
     pub fn emit_test_hook(&self, hook_name: Option<&str>, tenant_id: &str) -> serde_json::Value {
-        match self.hooks.lock().unwrap().as_ref() {
+        let dispatcher = self.hooks.lock().unwrap().clone();
+        match dispatcher {
             Some(d) => d.emit_test(hook_name, tenant_id),
             None => serde_json::json!({"status": "no_hooks_configured", "dispatched_hooks": 0}),
         }
@@ -1004,7 +1006,8 @@ impl AldersonSidecar {
             latency_ms,
             top_evidence,
         };
-        if let Some(dispatcher) = self.hooks.lock().unwrap().as_ref() {
+        let dispatcher = self.hooks.lock().unwrap().clone();
+        if let Some(dispatcher) = dispatcher {
             dispatcher.emit(&decision);
         }
         Ok(decision)
@@ -1042,17 +1045,17 @@ impl AldersonSidecar {
     }
 
     pub fn health_json(&self) -> serde_json::Value {
-        let tmap = self.tenants.lock().unwrap();
-        let active_entities: usize = tmap.values().map(|t| t.actors.len()).sum();
-        let active_targets: usize = tmap.values().map(|t| t.targets.len()).sum();
+        let (active_tenants, active_entities, active_targets) = {
+            let tmap = self.tenants.lock().unwrap();
+            let active_entities: usize = tmap.values().map(|t| t.actors.len()).sum();
+            let active_targets: usize = tmap.values().map(|t| t.targets.len()).sum();
+            (tmap.len(), active_entities, active_targets)
+        };
         let ram_kb = ((active_entities + active_targets) * self.manifest.state_bytes_fp16) as f64 / 1024.0;
         let lats: Vec<f64> = self.latencies_ms.lock().unwrap().iter().copied().collect();
         let (p50, p99) = percentiles(&lats);
-        let (hooks_cfg, hooks_del, hooks_fail, hooks_drop, hooks_dedup) = self
-            .hooks
-            .lock()
-            .unwrap()
-            .as_ref()
+        let dispatcher = self.hooks.lock().unwrap().clone();
+        let (hooks_cfg, hooks_del, hooks_fail, hooks_drop, hooks_dedup) = dispatcher
             .map(|d| d.summary_counts())
             .unwrap_or((0, 0, 0, 0, 0));
         serde_json::json!({
@@ -1063,7 +1066,7 @@ impl AldersonSidecar {
             "ctx_dim": self.manifest.ctx_dim,
             "workers": self.workers.len(),
             "bytes_per_entity": self.manifest.state_bytes_fp16,
-            "active_tenants": tmap.len(),
+            "active_tenants": active_tenants,
             "active_entities": active_entities,
             "active_targets": active_targets,
             "entity_state_ram_kb": (ram_kb * 10.0).round() / 10.0,
@@ -1110,7 +1113,8 @@ impl AldersonSidecar {
             self.feedback_fp.load(std::sync::atomic::Ordering::Relaxed),
             self.feedback_tp.load(std::sync::atomic::Ordering::Relaxed),
         );
-        if let Some(d) = self.hooks.lock().unwrap().as_ref() {
+        let dispatcher = self.hooks.lock().unwrap().clone();
+        if let Some(d) = dispatcher {
             out.push_str(&d.prometheus_lines());
         }
         out
