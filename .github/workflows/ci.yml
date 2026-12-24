@@ -33,3 +33,5 @@ jobs:
           pip install -e ./python pytest
       - name: Run unit tests (strict zero-PyTorch check)
         run: pytest -v tests/test_sidecar.py
+      - name: Run SQL-in-text regression eval
+        run: python evals/sql_in_text.py --mode syntax --strict

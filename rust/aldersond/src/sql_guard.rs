@@ -30,6 +30,10 @@ const PROSE_STOPWORDS: &[&str] = &[
     "our", "your", "they", "it", "this", "that", "these", "those", "here", "how", "why", "when",
     "what", "if", "because", "instead", "please", "check", "run", "use", "using", "try", "like",
     "via", "not", "just", "also", "than", "after", "before", "without", "my", "a", "an",
+    "which", "who", "only", "very", "still", "already", "then", "too", "but", "so", "have",
+    "has", "had", "some", "any", "more", "most", "into", "over", "under", "while", "since",
+    "once", "ran", "saw", "got", "looks", "seems", "works", "worked", "generated", "returns",
+    "returned", "rows", "staging", "production", "clean",
 ];
 
 const PROSE_DOC_CONTEXT_WORDS: &[&str] = &[
@@ -95,7 +99,7 @@ impl SqlGuard {
             )
             .unwrap(),
             breakout_re: Regex::new(
-                r"(?i)(?:['\x22`]\s*(?:or|and|xor|union\b|;|--|\#|/\*)|\b(?:or|and)\s+(?:\d+\s*=\s*\d+|['\x22]\w+['\x22]\s*=\s*['\x22]\w+['\x22])|;\s*(?:drop|delete|insert|update|select|exec|declare|waitfor)\b|\(\s*select\b|(?:pg_sleep|sleep|benchmark)\s*\(|--\s|/\*)",
+                r"(?i)(?:['\x22`]\s*(?:(?:or|and|xor|union)\b|;|--|\#|/\*)|\b(?:or|and)\s+(?:\d+\s*=\s*\d+|['\x22]\w+['\x22]\s*=\s*['\x22]\w+['\x22])|;\s*(?:drop|delete|insert|update|select|exec|declare|waitfor)\b|\(\s*select\b|(?:pg_sleep|sleep|benchmark)\s*\(|--\s|/\*)",
             )
             .unwrap(),
             leading_breakout_re: Regex::new(
@@ -103,7 +107,7 @@ impl SqlGuard {
             )
             .unwrap(),
             sql_signal_re: Regex::new(
-                r"(?i)(?:\bselect\b.{1,80}\bfrom\b|\bunion\b(?:\s+all)?\s+\bselect\b|\bdrop\s+table\b|\binformation_schema\b|\border\s+by\b|\bgroup\s+by\b)",
+                r"(?i)(?:\bselect\b.{1,80}\bfrom\b|\bunion\b(?:\s+all)?\s+\bselect\b|\bdrop\s+table\b|\binsert\s+into\b|\bupdate\s+[a-z_]\w*\s+set\b|\bdelete\s+from\b|\b(?:create|alter|truncate)\s+table\b|\binformation_schema\b|\border\s+by\b|\bgroup\s+by\b)",
             )
             .unwrap(),
             sql_pre_delim_re: Regex::new(r"(?i)(?:['\x22`;(=,]|\*/|\bunion(?:\s+all)?)\s*$").unwrap(),
@@ -127,6 +131,17 @@ impl SqlGuard {
     }
 
     pub fn check_sqli_syntax(&self, decoded: &str) -> Option<&'static str> {
+        let owned;
+        let decoded = if decoded.contains("\\n") || decoded.contains("\\r") || decoded.contains("\\t")
+        {
+            owned = decoded
+                .replace("\\n", " ")
+                .replace("\\r", " ")
+                .replace("\\t", " ");
+            owned.as_str()
+        } else {
+            decoded
+        };
         if self.union_select_re.is_match(decoded) {
             return Some("sqli:union_select");
         }
@@ -167,10 +182,13 @@ impl SqlGuard {
             let after_slice = &decoded[full.end()..after_end];
             let has_pre_delim = self.sql_pre_delim_re.is_match(before_slice);
             let has_sql_after = self.sql_clause_after_re.is_match(after_slice);
-            let looks_english_after = matches!(
-                nxt.as_str(),
-                "and" | "or" | "to" | "for" | "with" | "in" | "that" | "which" | "is" | "was" | "it" | "before" | "after"
-            ) && !has_sql_after;
+            let looks_english_after = !has_explicit_sql_cols
+                && !has_pre_delim
+                && matches!(
+                    nxt.as_str(),
+                    "and" | "or" | "to" | "for" | "with" | "in" | "that" | "which" | "is" | "was" | "it" | "before" | "after"
+                )
+                && !has_sql_after;
             if looks_english_after {
                 continue;
             }

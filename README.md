@@ -184,6 +184,28 @@ print(dec.tier, dec.top_evidence)
 sidecar.save_snapshot("state.snapshot.safetensors")
 ```
 
+## Evals
+
+The `evals/sql_in_text.py` suite checks SQL-in-text false positives, SQL injection recall, prose-smuggling resistance, and multi-turn state taint. It contains 120 labeled test cases plus a multi-turn sequence on one actor.
+
+Run the deterministic verifier gate without model weights:
+
+```bash
+python evals/sql_in_text.py --mode syntax --strict
+```
+
+Run the full Python ONNX sidecar against a downloaded bundle:
+
+```bash
+python evals/sql_in_text.py --mode python --bundle ./models/alderson/onnx --strict
+```
+
+Run the same suite over HTTP against a live `aldersond` server:
+
+```bash
+python evals/sql_in_text.py --mode http --url http://127.0.0.1:8080 --strict
+```
+
 ## Containers
 
 The Rust container in `deploy/Dockerfile.rust` packages `aldersond`, ONNX Runtime, and the model bundle into roughly 70 MB. The Python ONNX container in `deploy/Dockerfile.onnx` builds to roughly 150 MB with no PyTorch or Transformers.

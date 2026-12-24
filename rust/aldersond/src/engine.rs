@@ -50,6 +50,7 @@ pub struct ModelManifest {
     pub max_length: usize,
     pub fixed_buckets: Vec<usize>,
     pub default_threshold: f32,
+    #[allow(dead_code)]
     pub inline_threshold: f32,
     pub default_encoder: String,
     pub int8_encoder: String,
@@ -938,7 +939,7 @@ impl AldersonSidecar {
             "allowlisted"
         } else if is_benign_sql_prose {
             "allow"
-        } else if syntax_hit && (base_score >= self.manifest.inline_threshold || event_score >= ent_thr) {
+        } else if syntax_hit {
             "auto_block"
         } else if eff_ent_score >= ent_thr + 0.85 || (is_borderline && prior_hi >= 1) {
             "incident_page"

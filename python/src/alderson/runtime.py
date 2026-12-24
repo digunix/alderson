@@ -680,7 +680,6 @@ class AldersonSidecar:
     ) -> AldersonDecision:
         stratum = _extract_stratum(canon, surface, dt_sec=dt_sec)
         tmpl = extract_log_template(canon)
-        inline_thr = float(self.cfg.inline_threshold)  # type: ignore[arg-type]
 
         is_specific_asset = target_id.startswith(("pod:", "host:", "res:"))
         if self.cfg.enable_target_correlation and is_specific_asset and (syntax_hit or ev_score >= 0.0):
@@ -787,7 +786,7 @@ class AldersonSidecar:
             tier = AlertTier.WATCH
         elif sql_in_prose and not syntax_hit:
             tier = AlertTier.ALLOW
-        elif syntax_hit and (base_score >= inline_thr or ev_score >= ent_thr):
+        elif syntax_hit:
             tier = AlertTier.AUTO_BLOCK
         elif (
             dist_fanin_alert

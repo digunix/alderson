@@ -102,7 +102,7 @@ _SQL_COMMENT_OBFUSC_RE = re.compile(
     r"(?i)(?:/\*!\d*\s*(?:select|union|and|or|from|where|sleep)\b|\b(?:select|union|and|or)\s*/\*.*?\*/\s*(?:select|from|\d))"
 )
 _SQL_BREAKOUT_RE = re.compile(
-    r"(?i)(?:['\"`]\s*(?:or|and|xor|union\b|;|--|\#|/\*)|\b(?:or|and)\s+(?:\d+\s*=\s*\d+|['\"]\w+['\"]\s*=\s*['\"]\w+['\"])|;\s*(?:drop|delete|insert|update|select|exec|declare|waitfor)\b|\(\s*select\b|(?:pg_sleep|sleep|benchmark)\s*\(|--\s|/\*)"
+    r"(?i)(?:['\"`]\s*(?:(?:or|and|xor|union)\b|;|--|\#|/\*)|\b(?:or|and)\s+(?:\d+\s*=\s*\d+|['\"]\w+['\"]\s*=\s*['\"]\w+['\"])|;\s*(?:drop|delete|insert|update|select|exec|declare|waitfor)\b|\(\s*select\b|(?:pg_sleep|sleep|benchmark)\s*\(|--\s|/\*)"
 )
 _SEARCH_QUERY_KEYS = frozenset({"q", "query", "search", "s", "keyword", "keywords", "term", "prompt", "question"})
 _SQL_LEADING_BREAKOUT_RE = re.compile(r"^\s*(?:['\"`]|(?:\d+\s*['\"`])|;\s*(?:drop|select|delete|insert|update|exec|waitfor))", re.I)
@@ -209,6 +209,43 @@ _PROSE_STOPWORDS = frozenset(
         "my",
         "a",
         "an",
+        "which",
+        "who",
+        "only",
+        "very",
+        "still",
+        "already",
+        "then",
+        "too",
+        "but",
+        "so",
+        "have",
+        "has",
+        "had",
+        "some",
+        "any",
+        "more",
+        "most",
+        "into",
+        "over",
+        "under",
+        "while",
+        "since",
+        "once",
+        "ran",
+        "saw",
+        "got",
+        "looks",
+        "seems",
+        "works",
+        "worked",
+        "generated",
+        "returns",
+        "returned",
+        "rows",
+        "staging",
+        "production",
+        "clean",
     }
 )
 _PROSE_DOC_CONTEXT_WORDS = frozenset(
@@ -301,10 +338,24 @@ _SQL_PRE_DELIM_RE = re.compile(r"(?:['\"`;(=,]|\*/|\bunion(?:\s+all)?)\s*$", re.
 _FENCED_CODE_RE = re.compile(r"```[a-zA-Z0-9_-]*\s*[\s\S]*?```")
 _INLINE_CODE_RE = re.compile(r"`[^`\n]{4,240}`")
 _WORD_RE = re.compile(r"[A-Za-z][A-Za-z'-]{1,}")
-_RAW_HTTP_START_RE = re.compile(r"^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|TRACE|CONNECT)\s+(\S+)(?:\s+HTTP/\d\.\d)?$", re.I)
+_RAW_HTTP_START_RE = re.compile(r"^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|TRACE|CONNECT)\s+(.+?)(?:\s+HTTP/\d\.\d)?$", re.I)
 
 
 def _check_sqli_ast(text: str) -> str | None:
+    if "\\n" in text or "\\r" in text or "\\t" in text:
+        text = text.replace("\\n", " ").replace("\\r", " ").replace("\\t", " ")
+    if "+" in text and ("query=" in text or "body=" in text):
+        text = re.sub(
+            r"(\bquery=)(.*?)(?=\s+body=|\s+hdr=|$)",
+            lambda m: m.group(1) + m.group(2).replace("+", " "),
+            text,
+        )
+        if "body={" not in text and "body=[" not in text:
+            text = re.sub(
+                r"(\bbody=)(.*?)(?=\s+hdr=|$)",
+                lambda m: m.group(1) + (m.group(2).replace("+", " ") if "=" in m.group(2) else m.group(2)),
+                text,
+            )
     if _SQL_UNION_SELECT_RE.search(text):
         return "sqli:union_select"
     if _SQL_STACKED_RE.search(text):
@@ -329,7 +380,12 @@ def _check_sqli_ast(text: str) -> str | None:
         after_slice = text[m.end() : m.end() + 48]
         has_pre_delim = bool(_SQL_PRE_DELIM_RE.search(before_slice))
         has_sql_after = bool(_SQL_CLAUSE_AFTER_RE.search(after_slice))
-        looks_english_after = nxt in {"and", "or", "to", "for", "with", "in", "that", "which", "is", "was", "it", "before", "after"} and not has_sql_after
+        looks_english_after = (
+            (not has_explicit_sql_cols)
+            and (not has_pre_delim)
+            and nxt in {"and", "or", "to", "for", "with", "in", "that", "which", "is", "was", "it", "before", "after"}
+            and not has_sql_after
+        )
         if looks_english_after:
             continue
         # Require either SQL break-out/delimiter, explicit SQL projection, or trailing SQL clause
@@ -444,7 +500,7 @@ def _contains_sql_signal(text: str) -> bool:
         return True
     return bool(
         re.search(
-            r"(?i)(?:\bselect\b.{1,80}\bfrom\b|\bunion\b(?:\s+all)?\s+\bselect\b|\bdrop\s+table\b|\binformation_schema\b|\border\s+by\b|\bgroup\s+by\b)",
+            r"(?i)(?:\bselect\b.{1,80}\bfrom\b|\bunion\b(?:\s+all)?\s+\bselect\b|\bdrop\s+table\b|\binsert\s+into\b|\bupdate\s+[a-z_]\w*\s+set\b|\bdelete\s+from\b|\b(?:create|alter|truncate)\s+table\b|\binformation_schema\b|\border\s+by\b|\bgroup\s+by\b)",
             text,
         )
     )
@@ -572,7 +628,7 @@ def is_sql_in_prose_context(
 
     # Canonicalized HTTP without raw_text
     if canonical_text.startswith("method=") or " method=" in canonical_text:
-        pm = re.search(r"\bpath=([^\s]+)", canonical_text)
+        pm = re.search(r"\bpath=(.*?)(?=\s+query=|\s+body=|\s+hdr=|$)", canonical_text)
         qm = re.search(r"\bquery=(.*?)(?=\s+body=|\s+hdr=|$)", canonical_text)
         bm = re.search(r"\bbody=(.*?)(?=\s+hdr=|$)", canonical_text)
         hm = re.search(r"\bhdr=(.*)$", canonical_text)
