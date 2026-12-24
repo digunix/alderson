@@ -40,7 +40,7 @@ from alderson.features import (
     extract_target_id,
 )
 from alderson.hooks import AlertHook, CallbackHook, HookConfig, HookDispatcher
-from alderson.syntax_verifier import verify_http_syntax
+from alderson.syntax_verifier import is_sql_in_prose_context, verify_http_syntax
 
 STAGE_NAMES: tuple[str, ...] = (
     "recon",
@@ -676,6 +676,7 @@ class AldersonSidecar:
         stage_logits_row: np.ndarray,
         baseline_dist: float,
         latency_ms: float,
+        sql_in_prose: bool = False,
     ) -> AldersonDecision:
         stratum = _extract_stratum(canon, surface, dt_sec=dt_sec)
         tmpl = extract_log_template(canon)
@@ -712,11 +713,15 @@ class AldersonSidecar:
         else:
             p_val, e_val = self._fallback_p_e(decision_score, ent_thr)
 
+        is_benign_sql_prose = bool(sql_in_prose and not syntax_hit)
         is_fanin_target = target_id.startswith(("route:", "pod:", "host:", "res:"))
         is_suspicious_ev = bool(
-            syntax_hit
-            or (meta.http_status is not None and meta.http_status in (401, 403))
-            or (decision_score >= max(1.0, ent_thr) and (not t_ctx.shadow_fitted or p_val <= 0.015))
+            (not is_benign_sql_prose)
+            and (
+                syntax_hit
+                or (meta.http_status is not None and meta.http_status in (401, 403))
+                or (decision_score >= max(1.0, ent_thr) and (not t_ctx.shadow_fitted or p_val <= 0.015))
+            )
         )
         if self.cfg.enable_target_correlation and is_fanin_target and not in_shadow:
             n_susp_actors, n_all_actors = t_ctx.target_fanin.record_and_count(
@@ -735,7 +740,7 @@ class AldersonSidecar:
         if dist_fanin_alert:
             self.distributed_fanin_alerts += 1
 
-        if not syntax_hit and decision_score < ent_thr - 1.2:
+        if is_benign_sql_prose or (not syntax_hit and decision_score < ent_thr - 1.2):
             e_val = min(e_val, 1.0)
 
         risk_dec = t_ctx.entity_risk.update(
@@ -780,6 +785,8 @@ class AldersonSidecar:
             tier = AlertTier.ALLOWLISTED
         elif in_shadow:
             tier = AlertTier.WATCH
+        elif sql_in_prose and not syntax_hit:
+            tier = AlertTier.ALLOW
         elif syntax_hit and (base_score >= inline_thr or ev_score >= ent_thr):
             tier = AlertTier.AUTO_BLOCK
         elif (
@@ -805,7 +812,9 @@ class AldersonSidecar:
         prev_ent_s = t_ctx.state_store.get_last_ent_score(meta.entity_id)
         delta_ent_s = float(eff_ent_score - prev_ent_s)
         top_stage = active_stages[0][0] if active_stages else "none"
-        if syntax_hit or is_borderline_hi or delta_ent_s >= 0.5 or ev_score >= ent_thr - 1.5:
+        if not (sql_in_prose and not syntax_hit) and (
+            syntax_hit or is_borderline_hi or delta_ent_s >= 0.5 or ev_score >= ent_thr - 1.5
+        ):
             t_ctx.state_store.record_evidence(
                 meta.entity_id,
                 {
@@ -855,7 +864,11 @@ class AldersonSidecar:
             threshold_offset=float(thr_off),
             top_evidence=top_ev_out,
         )
-        t_ctx.state_store.update_summary(meta.entity_id, eff_ent_score, is_high_risk=is_borderline_hi)
+        t_ctx.state_store.update_summary(
+            meta.entity_id,
+            eff_ent_score,
+            is_high_risk=bool(is_borderline_hi and not (sql_in_prose and not syntax_hit)),
+        )
         return dec
 
     def score_batch(self, events: list[tuple[str, EventContextMeta]]) -> list[AldersonDecision]:
@@ -872,6 +885,7 @@ class AldersonSidecar:
             dt_list: list[float] = []
             syntax_hits: list[bool] = []
             syntax_evs: list[str] = []
+            sql_prose_flags: list[bool] = []
 
             for raw_text, meta in events:
                 t_ctx = self._get_tenant(meta.tenant_id)
@@ -879,14 +893,24 @@ class AldersonSidecar:
                 canon = canonicalize_log(raw_text)
                 surf = detect_surface(canon, meta.surface)
                 tgt = extract_target_id(canon, surf, explicit_target=meta.target_id)
-                f_vec, dt_sec = t_ctx.baseline_tracker.extract_and_update(canon, meta)
+                f_vec, dt_sec = t_ctx.baseline_tracker.extract_and_update(canon, meta, raw_text=raw_text)
+                sql_prose = is_sql_in_prose_context(
+                    canon,
+                    raw_text=raw_text,
+                    route_expected_prose=meta.route_expected_prose,
+                )
                 canons.append(canon)
                 surfaces.append(surf)
                 targets.append(tgt)
                 f_list.append(f_vec)
                 dt_list.append(dt_sec)
+                sql_prose_flags.append(sql_prose)
                 if surf in {"http_waf", "mcp_agent"}:
-                    v = verify_http_syntax(canon)
+                    v = verify_http_syntax(
+                        canon,
+                        raw_text=raw_text,
+                        route_expected_prose=meta.route_expected_prose,
+                    )
                     syntax_hits.append(bool(v.is_auto_blockable))
                     syntax_evs.append(v.evidence if v.is_auto_blockable else "")
                 else:
@@ -954,7 +978,8 @@ class AldersonSidecar:
                     ev_scores[idx] = ev_w[j]
                     actor_ent_scores[idx] = ent_w[j]
                     stage_logits_all[idx] = stg_w[j]
-                    tenants[idx].state_store.put_state(events[idx][1].entity_id, st_next[j], ts=events[idx][1].ts)
+                    if not (sql_prose_flags[idx] and not syntax_hits[idx]):
+                        tenants[idx].state_store.put_state(events[idx][1].entity_id, st_next[j], ts=events[idx][1].ts)
 
             if self.cfg.enable_target_correlation:
                 target_waves: list[list[int]] = []
@@ -979,7 +1004,8 @@ class AldersonSidecar:
                     )
                     for j, idx in enumerate(wave):
                         target_ent_scores[idx] = t_ent_w[j]
-                        tenants[idx].target_state_store.put_state(targets[idx], t_next[j], ts=events[idx][1].ts)
+                        if not (sql_prose_flags[idx] and not syntax_hits[idx]):
+                            tenants[idx].target_state_store.put_state(targets[idx], t_next[j], ts=events[idx][1].ts)
 
             elapsed_sec = time.perf_counter() - t0
             per_ev_ms = (elapsed_sec * 1000.0) / max(1, N)
@@ -1004,6 +1030,7 @@ class AldersonSidecar:
                     stage_logits_row=stage_logits_all[i],
                     baseline_dist=float(base_dists[i]),
                     latency_ms=per_ev_ms,
+                    sql_in_prose=sql_prose_flags[i],
                 )
                 decisions.append(dec)
                 self.tier_counts[dec.tier] = self.tier_counts.get(dec.tier, 0) + 1

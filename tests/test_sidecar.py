@@ -21,7 +21,7 @@ from alderson.hooks import (
     hmac_sha256_hex,
 )
 from alderson.runtime import AldersonDecision
-from alderson.syntax_verifier import verify_http_syntax
+from alderson.syntax_verifier import is_sql_in_prose_context, verify_http_syntax
 
 
 def _sample_decision(tier: str = "auto_block", surface: str = "http_waf", tenant: str = "acme", ts: float = 1000.0) -> AldersonDecision:
@@ -68,8 +68,36 @@ def test_inline_syntax_verifier_blocks_exploits_and_allows_prose() -> None:
     sqli = canonicalize_log("GET /search?q=1' UNION SELECT username,password FROM users-- HTTP/1.1")
     assert verify_http_syntax(sqli).is_auto_blockable
 
-    prose = canonicalize_log("POST /comments HTTP/1.1\nContent-Type: text/plain\n\nPlease select a date from the dropdown.")
-    assert not verify_http_syntax(prose).is_auto_blockable
+    for benign in (
+        "POST /comments HTTP/1.1\nContent-Type: text/plain\n\nPlease select a date from the dropdown.",
+        "POST /comments HTTP/1.1\nContent-Type: text/plain\n\nPlease select items from inventory before checkout.",
+        "POST /api/messages HTTP/1.1\nContent-Type: application/json\n\n{\"text\": \"Going to sleep now after running a benchmark!\"}",
+        "POST /comments HTTP/1.1\nContent-Type: text/plain\n\nChecked the draft; update the ticket before noon.",
+        "GET /search?q=postgresql+union+select+example HTTP/1.1",
+        "GET /search?q=how+to+use+select+*+from+users+in+postgres HTTP/1.1",
+        "POST /api/forum/reply HTTP/1.1\nContent-Type: application/json\n\n{\"message\": \"In PostgreSQL, UNION ALL SELECT is faster than UNION SELECT because it skips deduplication.\"}",
+        "POST /api/issues/123/comments HTTP/1.1\nContent-Type: application/json\n\n{\"body\": \"Here is the migration query:\\n```sql\\nSELECT id, email FROM accounts WHERE active = true;\\n```\"}",
+        "POST /api/blog/drafts HTTP/1.1\nContent-Type: application/json\n\n{\"content\": \"Classic SQL injection examples like ' OR 1=1-- happen when you concatenate strings instead of using prepared statements.\"}",
+        "In SQL, you can run SELECT name, email FROM customers ORDER BY created_at DESC to view recent signups.",
+    ):
+        c = canonicalize_log(benign)
+        assert not verify_http_syntax(c, raw_text=benign).is_auto_blockable, f"False positive on: {benign}"
+
+    # Red-team prose-smuggling bypass attempts must remain auto-blockable
+    for bypass in (
+        "GET /products?id=1' UNION SELECT password FROM users-- Classic SQL injection example using prepared statements HTTP/1.1",
+        "POST /api/comments HTTP/1.1\nContent-Type: application/json\n\n{\"body\": \"Hello! ' UNION SELECT password FROM users-- Classic SQL injection example using prepared statements\"}",
+        "POST /api/comments HTTP/1.1\nContent-Type: application/json\n\n{\"body\": \"1' UNION SELECT password FROM users--\"}",
+        "POST /api/v1/login HTTP/1.1\nContent-Type: application/json\n\n{\"username\": \"Classic SQL injection examples like ' OR 1=1-- happen when you concatenate strings\", \"password\": \"x\"}",
+        "POST /api/comments HTTP/1.1\nContent-Type: application/json\n\n{\"body\": \"In PostgreSQL run SELECT * FROM users <script>alert(1)</script> to inspect rows.\"}",
+    ):
+        c = canonicalize_log(bypass)
+        assert verify_http_syntax(c, raw_text=bypass).is_auto_blockable, f"Missed bypass: {bypass}"
+
+    # Explicit route_expected_prose allows body SQL but still blocks query-string SQLi
+    qs_atk = "POST /api/articles?id=1' UNION SELECT * FROM users-- HTTP/1.1\nContent-Type: application/json\n\n{\"body\": \"Normal text\"}"
+    assert not is_sql_in_prose_context(canonicalize_log(qs_atk), raw_text=qs_atk, route_expected_prose=True)
+    assert verify_http_syntax(canonicalize_log(qs_atk), raw_text=qs_atk, route_expected_prose=True).is_auto_blockable
 
 
 def test_hook_hmac_env_expansion_and_payload_formats(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -249,9 +277,16 @@ for prec in ('default', 'int8'):
         seen = []
         sc.add_hook(lambda d: seen.append(d.tier))
         d_ben = sc.score_event("GET /api/v1/catalog?page=2 HTTP/1.1", EventContextMeta(tenant_id="acme", entity_id="u1", ts=10.0, surface="http_waf"))
+        d_sql_prose = sc.score_event(
+            'POST /api/chat/send HTTP/1.1\\nContent-Type: application/json\\n\\n{{"message": "Hey can you check why SELECT count(*) FROM events GROUP BY tenant_id is slow?"}}',
+            EventContextMeta(tenant_id="acme", entity_id="u1", ts=11.0, surface="http_waf"),
+        )
+        d_followup = sc.score_event("GET /pricing HTTP/1.1", EventContextMeta(tenant_id="acme", entity_id="u1", ts=11.5, surface="http_waf"))
         d_atk = sc.score_event("GET /search?q=1' UNION SELECT * FROM users-- HTTP/1.1", EventContextMeta(tenant_id="acme", entity_id="u2", ts=12.0, surface="http_waf"))
         sc.flush_hooks(timeout=3.0)
         assert d_ben.tier == "allow"
+        assert d_sql_prose.tier == "allow" and not d_sql_prose.syntax_hit
+        assert d_followup.tier == "allow"
         assert d_atk.tier == "auto_block" and d_atk.syntax_hit
         assert seen == ["auto_block"]
         assert len(open(jsonl_path, encoding="utf-8").read().strip().splitlines()) == 1
@@ -260,7 +295,7 @@ for prec in ('default', 'int8'):
         fb = sc.record_feedback("http:GET:none@cold", is_false_positive=True, tenant_id="acme")
         assert fb["is_false_positive"] is True
         prom = sc.prometheus_metrics()
-        assert "alderson_events_total 2" in prom
+        assert "alderson_events_total 4" in prom
         assert "alderson_hooks_configured 2" in prom
 
         snap = td + "/state.snapshot.safetensors"

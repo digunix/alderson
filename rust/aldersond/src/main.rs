@@ -3,6 +3,7 @@
 mod engine;
 mod envoy_grpc;
 mod hooks;
+mod sql_guard;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

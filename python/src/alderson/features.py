@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from alderson.calibration import extract_log_template
-from alderson.syntax_verifier import verify_http_syntax
+from alderson.syntax_verifier import is_sql_in_prose_context, verify_http_syntax
 
 CONTEXT_FEATURE_DIM = 40
 
@@ -177,13 +177,28 @@ class OnlineBaselineTracker:
         for bg, cnt in state.get("op_transitions", []):  # type: ignore[union-attr]
             self._op_transitions[str(bg)] = int(cnt)
 
-    def extract_and_update(self, canonical_text: str, meta: EventContextMeta) -> tuple[np.ndarray, float]:
+    def extract_and_update(
+        self,
+        canonical_text: str,
+        meta: EventContextMeta,
+        *,
+        raw_text: str = "",
+    ) -> tuple[np.ndarray, float]:
         vec = np.zeros(CONTEXT_FEATURE_DIM, dtype=np.float32)
         surface = detect_surface(canonical_text, meta.surface)
         tmpl = extract_log_template(canonical_text)
+        sql_in_prose = is_sql_in_prose_context(
+            canonical_text,
+            raw_text=raw_text,
+            route_expected_prose=meta.route_expected_prose,
+        )
 
         if surface in {"http_waf", "mcp_agent"}:
-            v = verify_http_syntax(canonical_text)
+            v = verify_http_syntax(
+                canonical_text,
+                raw_text=raw_text,
+                route_expected_prose=meta.route_expected_prose,
+            )
             if v.is_exploit:
                 joined = v.evidence
                 if "sqli:" in joined:
@@ -247,7 +262,7 @@ class OnlineBaselineTracker:
         vec[18] = float(min(1.0, math.log1p(g_cnt) / 10.0))
         vec[19] = float(1.0 / (1.0 + 0.5 * e_op_cnt))
         vec[20] = float(min(1.0, math.log1p(age_days) / 5.5))
-        vec[21] = 1.0 if (bool(_AUTOMATION_ROLE_RE.search(meta.entity_role)) or meta.route_expected_prose) else 0.0
+        vec[21] = 1.0 if (bool(_AUTOMATION_ROLE_RE.search(meta.entity_role)) or meta.route_expected_prose or sql_in_prose) else 0.0
         vec[22] = float(np.clip(meta.asset_criticality, 0.0, 1.0))
 
         vec[23] = float(min(1.0, math.log1p(dt_sec) / 8.0))

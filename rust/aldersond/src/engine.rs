@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 
 use crate::hooks::HookDispatcher;
+use crate::sql_guard::{url_decode_twice, SqlGuard};
 
 pub const CONTEXT_FEATURE_DIM: usize = 40;
 pub const NUM_STAGES: usize = 8;
@@ -187,7 +188,7 @@ struct CompiledDetectors {
     jwt_re: Regex,
     secret_re: Regex,
     ssn_re: Regex,
-    sqli_re: Regex,
+    sql_guard: SqlGuard,
     xss_re: Regex,
     cmdi_re: Regex,
     lfi_re: Regex,
@@ -210,7 +211,7 @@ impl CompiledDetectors {
             jwt_re: Regex::new(r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}").unwrap(),
             secret_re: Regex::new(r"(?i)\b(bearer\s+[A-Za-z0-9\-._~+/]{16,}=*|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{30,}|sk-[A-Za-z0-9]{20,})").unwrap(),
             ssn_re: Regex::new(r"\b\d{3}-\d{2}-\d{4}\b").unwrap(),
-            sqli_re: Regex::new(r"(?i)(?:union\s+(?:all\s+)?select\b|'\s*(?:or|and)\s+['\d]+=|;\s*(?:drop|delete|insert|update)\s+|sleep\(\d+\)|waitfor\s+delay|information_schema\b)").unwrap(),
+            sql_guard: SqlGuard::new(),
             xss_re: Regex::new(r"(?i)(?:<script\b|javascript:|on(?:error|load|mouseover|focus)\s*=|<iframe\b|<svg\b[^>]*onload)").unwrap(),
             cmdi_re: Regex::new(r"(?i)(?:[;|&`]\s*(?:cat|id|whoami|uname|curl|wget|nc|bash|sh|python)\b|\$\([^)]+\)|/bin/(?:ba)?sh)").unwrap(),
             lfi_re: Regex::new(r"(?i)(?:\.\./\.\./|/etc/passwd|/etc/shadow|win\.ini|php://filter)").unwrap(),
@@ -248,13 +249,34 @@ impl CompiledDetectors {
                     Some((p, q)) => (p, Some(q)),
                     None => (uri.as_str(), None),
                 };
-                let rest: Vec<&str> = scrubbed.lines().skip(1).filter(|l| !l.trim().is_empty()).collect();
+                let mut hdrs: Vec<&str> = Vec::new();
+                let mut body_lines: Vec<&str> = Vec::new();
+                let mut in_body = false;
+                for ln in scrubbed.lines().skip(1) {
+                    if !in_body {
+                        if ln.trim().is_empty() {
+                            in_body = true;
+                            continue;
+                        }
+                        if ln.contains(':') {
+                            hdrs.push(ln.trim());
+                        } else {
+                            in_body = true;
+                            body_lines.push(ln.trim());
+                        }
+                    } else if !ln.trim().is_empty() {
+                        body_lines.push(ln.trim());
+                    }
+                }
                 let mut out = format!("method={} path={}", parts[0], path);
                 if let Some(q) = query {
                     out.push_str(&format!(" query={}", q));
                 }
-                if !rest.is_empty() {
-                    out.push_str(&format!(" body={}", rest.join(" ")));
+                if !body_lines.is_empty() {
+                    out.push_str(&format!(" body={}", body_lines.join(" ")));
+                }
+                if !hdrs.is_empty() {
+                    out.push_str(&format!(" hdr={}", hdrs.join(" ; ")));
                 }
                 return out;
             }
@@ -308,63 +330,56 @@ impl CompiledDetectors {
         format!("surface:{}", surface)
     }
 
-    fn url_decode_lossy(s: &str) -> String {
-        let bytes = s.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'+' {
-                out.push(b' ');
-                i += 1;
-            } else if bytes[i] == b'%' && i + 2 < bytes.len() {
-                if let (Some(h1), Some(h2)) = ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16)) {
-                    out.push(((h1 << 4) | h2) as u8);
-                    i += 3;
-                    continue;
-                }
-                out.push(bytes[i]);
-                i += 1;
-            } else {
-                out.push(bytes[i]);
-                i += 1;
+    fn check_syntax(
+        &self,
+        raw: &str,
+        canon: &str,
+        surface: &str,
+        route_expected_prose: bool,
+    ) -> ([f32; 8], bool, String, bool) {
+        let mut flags = [0.0f32; 8];
+        let decoded = url_decode_twice(canon);
+        let mut non_sql_hits: Vec<&str> = Vec::new();
+        if surface == "http_waf" || surface == "mcp_agent" {
+            if self.xss_re.is_match(&decoded) {
+                flags[1] = 1.0;
+                non_sql_hits.push("xss:tag_or_handler");
+            }
+            if self.cmdi_re.is_match(&decoded) {
+                flags[2] = 1.0;
+                non_sql_hits.push("cmdi:shell_meta");
+            }
+            if self.lfi_re.is_match(&decoded) {
+                flags[3] = 1.0;
+                non_sql_hits.push("lfi:path_traversal");
+            }
+            if self.ssti_re.is_match(&decoded) {
+                flags[4] = 1.0;
+                non_sql_hits.push("ssti:template_or_jndi");
+            }
+            if self.ssrf_re.is_match(&decoded) {
+                flags[5] = 1.0;
+                non_sql_hits.push("ssrf:imds_or_file");
             }
         }
-        String::from_utf8_lossy(&out).into_owned()
-    }
+        let non_sql_hit = !non_sql_hits.is_empty();
+        let sql_in_prose = self.sql_guard.is_sql_in_prose_context(
+            raw,
+            canon,
+            non_sql_hit,
+            route_expected_prose,
+        );
 
-    fn check_syntax(&self, canon: &str, surface: &str) -> ([f32; 8], bool, String) {
-        let mut flags = [0.0f32; 8];
-        if surface != "http_waf" && surface != "mcp_agent" {
-            return (flags, false, String::new());
-        }
-        let decoded = Self::url_decode_lossy(&Self::url_decode_lossy(canon));
         let mut hits: Vec<&str> = Vec::new();
-        if self.sqli_re.is_match(&decoded) {
-            flags[0] = 1.0;
-            hits.push("sqli:syntax");
+        if (surface == "http_waf" || surface == "mcp_agent") && !sql_in_prose {
+            if let Some(sqli_tag) = self.sql_guard.check_sqli_syntax(&decoded) {
+                flags[0] = 1.0;
+                hits.push(sqli_tag);
+            }
         }
-        if self.xss_re.is_match(&decoded) {
-            flags[1] = 1.0;
-            hits.push("xss:tag_or_handler");
-        }
-        if self.cmdi_re.is_match(&decoded) {
-            flags[2] = 1.0;
-            hits.push("cmdi:shell_meta");
-        }
-        if self.lfi_re.is_match(&decoded) {
-            flags[3] = 1.0;
-            hits.push("lfi:path_traversal");
-        }
-        if self.ssti_re.is_match(&decoded) {
-            flags[4] = 1.0;
-            hits.push("ssti:template_or_jndi");
-        }
-        if self.ssrf_re.is_match(&decoded) {
-            flags[5] = 1.0;
-            hits.push("ssrf:imds_or_file");
-        }
+        hits.extend(non_sql_hits);
         let is_hit = !hits.is_empty();
-        (flags, is_hit, hits.join(","))
+        (flags, is_hit, hits.join(","), sql_in_prose)
     }
 }
 
@@ -694,7 +709,9 @@ impl AldersonSidecar {
         let target_id = self
             .detectors
             .extract_target(&canon, &surface, req.target_id.as_deref());
-        let (syntax_flags, syntax_hit, syntax_evidence) = self.detectors.check_syntax(&canon, &surface);
+        let (syntax_flags, syntax_hit, syntax_evidence, sql_in_prose) =
+            self.detectors
+                .check_syntax(&req.raw, &canon, &surface, req.route_expected_prose);
 
         let state_elems = self.manifest.num_heads * self.manifest.head_state_dim;
         let (f_vec, dt_sec, actor_state_prev, target_state_prev, target_dt, prior_hi, prev_ent_s, is_al, thr_off) = {
@@ -752,7 +769,10 @@ impl AldersonSidecar {
             f[18] = 0.0;
             f[19] = 1.0 / (1.0 + 0.5 * (slot.win_events.len() as f32));
             f[20] = ((1.0 + age_days).ln() / 5.5).min(1.0);
-            f[21] = if self.detectors.auto_role_re.is_match(&req.entity_role) || req.route_expected_prose {
+            f[21] = if self.detectors.auto_role_re.is_match(&req.entity_role)
+                || req.route_expected_prose
+                || sql_in_prose
+            {
                 1.0
             } else {
                 0.0
@@ -911,10 +931,13 @@ impl AldersonSidecar {
         active_stages.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         active_stages.truncate(4);
 
+        let is_benign_sql_prose = sql_in_prose && !syntax_hit;
         let ent_thr = self.manifest.default_threshold.max(0.0) + thr_off;
-        let is_borderline = eff_ent_score >= ent_thr;
+        let is_borderline = eff_ent_score >= ent_thr && !is_benign_sql_prose;
         let tier = if is_al {
             "allowlisted"
+        } else if is_benign_sql_prose {
+            "allow"
         } else if syntax_hit && (base_score >= self.manifest.inline_threshold || event_score >= ent_thr) {
             "auto_block"
         } else if eff_ent_score >= ent_thr + 0.85 || (is_borderline && prior_hi >= 1) {
@@ -938,38 +961,42 @@ impl AldersonSidecar {
             let mut tmap = self.tenants.lock().unwrap();
             let tenant = tmap.get_mut(&req.tenant_id).unwrap();
             let slot = tenant.actors.get_mut(&req.entity_id).unwrap();
-            slot.set_state_f32(&st_next[..state_elems]);
-            slot.last_ent_score = eff_ent_score;
-            if is_borderline {
-                slot.high_hits += 1;
-            }
-            if syntax_hit || is_borderline || delta_s >= 0.5 {
-                slot.evidence.push(EvidenceItem {
-                    ts: now_ts,
-                    surface: surface.clone(),
-                    event_score,
-                    entity_score: eff_ent_score,
-                    delta_score: delta_s,
-                    top_stage,
-                    syntax_evidence: syntax_evidence.clone(),
-                });
-                slot.evidence.sort_by(|a, b| {
-                    b.delta_score
-                        .partial_cmp(&a.delta_score)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                slot.evidence.truncate(5);
+            if !is_benign_sql_prose {
+                slot.set_state_f32(&st_next[..state_elems]);
+                slot.last_ent_score = eff_ent_score;
+                if is_borderline {
+                    slot.high_hits += 1;
+                }
+                if syntax_hit || is_borderline || delta_s >= 0.5 {
+                    slot.evidence.push(EvidenceItem {
+                        ts: now_ts,
+                        surface: surface.clone(),
+                        event_score,
+                        entity_score: eff_ent_score,
+                        delta_score: delta_s,
+                        top_stage,
+                        syntax_evidence: syntax_evidence.clone(),
+                    });
+                    slot.evidence.sort_by(|a, b| {
+                        b.delta_score
+                            .partial_cmp(&a.delta_score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    slot.evidence.truncate(5);
+                }
             }
             let out_ev = if matches!(tier.as_str(), "auto_block" | "incident_page" | "verify") {
                 slot.evidence.iter().take(3).cloned().collect()
             } else {
                 Vec::new()
             };
-            let t_fp16: Vec<f16> = st_next[state_elems..state_elems * 2]
-                .iter()
-                .map(|&v| f16::from_f32(v))
-                .collect();
-            tenant.targets.insert(target_id.clone(), t_fp16);
+            if !is_benign_sql_prose {
+                let t_fp16: Vec<f16> = st_next[state_elems..state_elems * 2]
+                    .iter()
+                    .map(|&v| f16::from_f32(v))
+                    .collect();
+                tenant.targets.insert(target_id.clone(), t_fp16);
+            }
             out_ev
         };
 
