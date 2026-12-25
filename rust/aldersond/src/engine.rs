@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 
 use crate::hooks::HookDispatcher;
-use crate::sql_guard::{url_decode_twice, SqlGuard};
+use crate::sql_guard::{truncate_utf8, url_decode_twice, SqlGuard};
 
 pub const CONTEXT_FEATURE_DIM: usize = 40;
 pub const NUM_STAGES: usize = 8;
@@ -196,6 +196,7 @@ struct CompiledDetectors {
     ssti_re: Regex,
     ssrf_re: Regex,
     priv_re: Regex,
+    cloud_tamper_re: Regex,
     egress_re: Regex,
     denied_re: Regex,
     auto_role_re: Regex,
@@ -214,11 +215,12 @@ impl CompiledDetectors {
             ssn_re: Regex::new(r"\b\d{3}-\d{2}-\d{4}\b").unwrap(),
             sql_guard: SqlGuard::new(),
             xss_re: Regex::new(r"(?i)(?:<script\b|javascript:|on(?:error|load|mouseover|focus)\s*=|<iframe\b|<svg\b[^>]*onload)").unwrap(),
-            cmdi_re: Regex::new(r"(?i)(?:[;|&`]\s*(?:cat|id|whoami|uname|curl|wget|nc|bash|sh|python)\b|\$\([^)]+\)|/bin/(?:ba)?sh)").unwrap(),
-            lfi_re: Regex::new(r"(?i)(?:\.\./\.\./|/etc/passwd|/etc/shadow|win\.ini|php://filter)").unwrap(),
+            cmdi_re: Regex::new(r"(?i)(?:(?:;|&&|\|\||\||`|\$\()\s*(?:/bin/|/usr/bin/)?(?:cat|id|whoami|uname|curl|wget|nc|ncat|netcat|bash|sh|zsh|python|python3|perl|ruby|php)\b(?:\s|$|;|&|\||\)|`)|/bin/(?:ba)?sh\b)").unwrap(),
+            lfi_re: Regex::new(r"(?i)(?:\.\./\.\./|/etc/passwd|/etc/shadow|win\.ini|php://filter|(?:/|^)(?:\.env(?:\.[a-z0-9_-]+)?|\.git/(?:config|HEAD)|\.aws/credentials|\.htpasswd|\.ssh/(?:id_rsa|authorized_keys)|wp-config\.php(?:\.bak)?)\b)").unwrap(),
             ssti_re: Regex::new(r"(?i)(?:\$\{jndi:(?:ldap|rmi|dns)://|\{\{\s*\d+\s*[\*\+]\s*\d+\s*\}\}|<!ENTITY\s+\w+\s+SYSTEM)").unwrap(),
             ssrf_re: Regex::new(r"(?i)(?:169\.254\.169\.254|metadata\.google\.internal|file:///etc/)").unwrap(),
-            priv_re: Regex::new(r"(?i)(?:secretsmanager:|kms:|sts:AssumeRole|iam:(?:Create|Attach|Put|Add|Update|PassRole)|keyvault|SecretGet|exec_shell|sudo\b|/etc/shadow|mimikatz|export_db)").unwrap(),
+            priv_re: Regex::new(r"(?i)(?:secretsmanager:|kms:(?:Decrypt|ScheduleKeyDeletion|DisableKey)|sts:AssumeRole|iam:(?:Create|Attach|Put|Add|Update|PassRole)|cloudtrail:(?:DeleteTrail|StopLogging|UpdateTrail|PutEventSelectors)|guardduty:(?:DeleteDetector|DisassociateFromMasterAccount|UpdateDetector)|config:(?:StopConfigurationRecorder|DeleteConfigurationRecorder)|keyvault|SecretGet|exec_shell|sudo\b|/etc/shadow|mimikatz|export_db)").unwrap(),
+            cloud_tamper_re: Regex::new(r"(?i)\bop=(?:cloudtrail:(?:DeleteTrail|StopLogging)|guardduty:(?:DeleteDetector|DisassociateFromMasterAccount)|config:(?:StopConfigurationRecorder|DeleteConfigurationRecorder))\b").unwrap(),
             egress_re: Regex::new(r"(?i)(?:webhook|pastebin|oast\.|interact\.sh|ngrok|burpcollaborator|discord\.com/api/webhooks|transfer\.sh|169\.254\.169\.254)").unwrap(),
             denied_re: Regex::new(r"(?i)(?:err=(?:AccessDenied|Unauthorized|Forbidden)|status=Failure|code=403|code=401)").unwrap(),
             auto_role_re: Regex::new(r"(?i)(?:ir_automation|responder|backup_verified|datadog|prometheus|healthcheck)").unwrap(),
@@ -239,18 +241,36 @@ impl CompiledDetectors {
 
     fn canonicalize(&self, raw: &str) -> String {
         let scrubbed = self.scrub_pii(raw.trim());
+        if scrubbed.starts_with('{') && scrubbed.ends_with('}') {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&scrubbed) {
+                if let Some(c) = canonicalize_json_value(&val) {
+                    if !c.is_empty() {
+                        return c;
+                    }
+                }
+            }
+        }
         if let Some(first_line) = scrubbed.lines().next() {
             let parts: Vec<&str> = first_line.split_whitespace().collect();
             if parts.len() >= 3
                 && matches!(parts[0], "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS")
                 && parts.last().map(|s| s.starts_with("HTTP/")).unwrap_or(false)
             {
-                let uri = parts[1..parts.len() - 1].join(" ");
+                let mut uri = parts[1..parts.len() - 1].join(" ");
+                let uri_low = uri.to_ascii_lowercase();
+                if uri_low.starts_with("http://") || uri_low.starts_with("https://") {
+                    if let Some((_, after)) = uri.split_once("://") {
+                        uri = match after.split_once('/') {
+                            Some((_, rest)) => format!("/{}", rest),
+                            None => "/".to_string(),
+                        };
+                    }
+                }
                 let (path, query) = match uri.split_once('?') {
                     Some((p, q)) => (p, Some(q)),
                     None => (uri.as_str(), None),
                 };
-                let mut hdrs: Vec<&str> = Vec::new();
+                let mut hdrs: Vec<String> = Vec::new();
                 let mut body_lines: Vec<&str> = Vec::new();
                 let mut in_body = false;
                 for ln in scrubbed.lines().skip(1) {
@@ -259,8 +279,10 @@ impl CompiledDetectors {
                             in_body = true;
                             continue;
                         }
-                        if ln.contains(':') {
-                            hdrs.push(ln.trim());
+                        if let Some((hn, hv_raw)) = ln.split_once(':') {
+                            if let Some(formatted) = filter_http_header(hn.trim(), hv_raw.trim()) {
+                                hdrs.push(formatted);
+                            }
                         } else {
                             in_body = true;
                             body_lines.push(ln.trim());
@@ -271,12 +293,15 @@ impl CompiledDetectors {
                 }
                 let mut out = format!("method={} path={}", parts[0], path);
                 if let Some(q) = query {
-                    out.push_str(&format!(" query={}", q));
+                    if !q.is_empty() {
+                        out.push_str(&format!(" query={}", q));
+                    }
                 }
                 if !body_lines.is_empty() {
                     out.push_str(&format!(" body={}", body_lines.join(" ")));
                 }
                 if !hdrs.is_empty() {
+                    hdrs.truncate(8);
                     out.push_str(&format!(" hdr={}", hdrs.join(" ; ")));
                 }
                 return out;
@@ -295,7 +320,14 @@ impl CompiledDetectors {
         if canon.starts_with("method=") || canon.contains(" method=") {
             return "http_waf".to_string();
         }
-        if canon.contains("op=ebpf_") || canon.contains("op=process_") || canon.contains("bin=") || canon.contains("cmd=") {
+        if canon.contains("op=ebpf_")
+            || canon.contains("op=process_")
+            || canon.contains("op=file_")
+            || canon.contains("op=registry_")
+            || canon.contains("op=dns_query")
+            || canon.contains("bin=")
+            || canon.contains("cmd=")
+        {
             return "host_ebpf".to_string();
         }
         "cloud_iam".to_string()
@@ -309,20 +341,20 @@ impl CompiledDetectors {
         }
         if surface == "http_waf" {
             if let Some(c) = self.path_re.captures(canon) {
-                return format!("route:{}", &c[1][..c[1].len().min(80)]);
+                return format!("route:{}", truncate_utf8(&c[1], 80));
             }
             return "route:/".to_string();
         }
         if surface == "host_ebpf" {
             if let Some(c) = self.pod_re.captures(canon) {
-                return format!("pod:{}", &c[1][..c[1].len().min(80)]);
+                return format!("pod:{}", truncate_utf8(&c[1], 80));
             }
             if let Some(c) = self.host_re.captures(canon) {
-                return format!("host:{}", &c[1][..c[1].len().min(80)]);
+                return format!("host:{}", truncate_utf8(&c[1], 80));
             }
         }
         if let Some(c) = self.res_re.captures(canon) {
-            return format!("res:{}", &c[1][..c[1].len().min(80)]);
+            return format!("res:{}", truncate_utf8(&c[1], 80));
         }
         if let Some(c) = self.op_re.captures(canon) {
             let svc = c[1].split(':').next().unwrap_or(&c[1]);
@@ -548,7 +580,7 @@ impl AldersonSidecar {
         for _ in 0..n_w {
             let enc_sess = Session::builder(&env)
                 .map_err(|e| anyhow!("{}", e))?
-                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .with_optimization_level(GraphOptimizationLevel::All)
                 .map_err(|e| anyhow!("{}", e))?
                 .with_intra_threads(intra_threads.max(1))
                 .map_err(|e| anyhow!("{}", e))?
@@ -558,7 +590,7 @@ impl AldersonSidecar {
                 .map_err(|e| anyhow!("failed loading encoder {:?}: {}", enc_path, e))?;
             let step_sess = Session::builder(&env)
                 .map_err(|e| anyhow!("{}", e))?
-                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .with_optimization_level(GraphOptimizationLevel::All)
                 .map_err(|e| anyhow!("{}", e))?
                 .with_intra_threads(1)
                 .map_err(|e| anyhow!("{}", e))?
@@ -715,7 +747,7 @@ impl AldersonSidecar {
                 .check_syntax(&req.raw, &canon, &surface, req.route_expected_prose);
 
         let state_elems = self.manifest.num_heads * self.manifest.head_state_dim;
-        let (f_vec, dt_sec, actor_state_prev, target_state_prev, target_dt, prior_hi, prev_ent_s, is_al, thr_off) = {
+        let (f_vec, dt_sec, actor_state_prev, target_state_prev, target_dt, prior_hi, prev_ent_s, is_al, thr_off, err_1m) = {
             let mut tmap = self.tenants.lock().unwrap();
             let tenant = tmap
                 .entry(req.tenant_id.clone())
@@ -830,6 +862,11 @@ impl AldersonSidecar {
                 .map(|x| x.2.as_str())
                 .collect();
             let err_15m = slot.win_events.iter().filter(|x| x.3).count() as f32;
+            let err_1m = slot
+                .win_events
+                .iter()
+                .filter(|x| x.3 && x.0 >= cutoff_1m)
+                .count();
             let priv_15m = slot.win_events.iter().filter(|x| x.4).count() as f32;
 
             let burst = ((cnt_1m - slot.ewma_rate_1m) / (1.0 + slot.ewma_rate_1m)).max(0.0);
@@ -888,7 +925,7 @@ impl AldersonSidecar {
                 }
             }
 
-            (f[..self.manifest.ctx_dim].to_vec(), dt, a_st, t_st, t_dt, prior_hi, prev_ent_s, is_al, thr_off)
+            (f[..self.manifest.ctx_dim].to_vec(), dt, a_st, t_st, t_dt, prior_hi, prev_ent_s, is_al, thr_off, err_1m)
         };
 
         let (u_vec, zb_vec, _bucket) = self.encode_batch_raw(std::slice::from_ref(&canon))?;
@@ -933,6 +970,12 @@ impl AldersonSidecar {
         active_stages.truncate(4);
 
         let is_benign_sql_prose = sql_in_prose && !syntax_hit;
+        let is_cloud_audit_tamper = surface == "cloud_iam"
+            && !canon.contains("status=Failure")
+            && self.detectors.cloud_tamper_re.is_match(&canon);
+        let is_http_auth_bruteforce = surface == "http_waf"
+            && matches!(req.http_status, Some(401) | Some(403))
+            && err_1m >= 10;
         let ent_thr = self.manifest.default_threshold.max(0.0) + thr_off;
         let is_borderline = eff_ent_score >= ent_thr && !is_benign_sql_prose;
         let tier = if is_al {
@@ -941,7 +984,11 @@ impl AldersonSidecar {
             "allow"
         } else if syntax_hit {
             "auto_block"
-        } else if eff_ent_score >= ent_thr + 0.85 || (is_borderline && prior_hi >= 1) {
+        } else if is_cloud_audit_tamper
+            || is_http_auth_bruteforce
+            || eff_ent_score >= ent_thr + 0.85
+            || (is_borderline && prior_hi >= 1)
+        {
             "incident_page"
         } else if is_borderline || event_score >= ent_thr - 1.0 {
             "verify"
@@ -1288,4 +1335,562 @@ pub fn resolve_default_ort_dylib() -> Option<PathBuf> {
         }
     }
     None
+}
+
+const HTTP_BOILERPLATE_HEADERS: &[&str] = &[
+    "accept",
+    "accept-language",
+    "accept-encoding",
+    "accept-charset",
+    "connection",
+    "keep-alive",
+    "pragma",
+    "cache-control",
+    "upgrade-insecure-requests",
+    "dnt",
+    "content-length",
+    "sec-fetch-dest",
+    "sec-fetch-mode",
+    "sec-fetch-site",
+    "sec-fetch-user",
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+];
+
+fn filter_http_header(name: &str, val: &str) -> Option<String> {
+    let low = name.to_ascii_lowercase();
+    if val.is_empty() || HTTP_BOILERPLATE_HEADERS.contains(&low.as_str()) {
+        return None;
+    }
+    if low == "host"
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+    {
+        return None;
+    }
+    if low == "cookie" {
+        let mut susp: Vec<&str> = Vec::new();
+        for pair in val.split(';') {
+            let ps = pair.trim();
+            if ps.is_empty() {
+                continue;
+            }
+            let benign = if let Some((ck, cv)) = ps.split_once('=') {
+                let ck_s = ck.trim();
+                let cv_s = cv.trim();
+                !ck_s.is_empty()
+                    && ck_s.len() <= 64
+                    && cv_s.len() <= 128
+                    && !ck_s.contains("..")
+                    && !cv_s.contains("..")
+                    && ck_s
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+                    && cv_s
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+            } else {
+                ps.len() <= 64
+                    && ps
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+            };
+            if !benign {
+                susp.push(ps);
+            }
+        }
+        if susp.is_empty() {
+            return None;
+        }
+        let joined = susp.join("; ");
+        return Some(format!("{}:{}", name, truncate_utf8(&joined, 180)));
+    }
+    if low == "referer" || low == "origin" {
+        let vlow = val.to_ascii_lowercase();
+        if vlow.starts_with("http://") || vlow.starts_with("https://") {
+            if let Some((_, after)) = val.split_once("://") {
+                let path = match after.split_once('/') {
+                    Some((_, rest)) if !rest.is_empty() => format!("/{}", rest),
+                    _ => return None,
+                };
+                return Some(format!("{}:{}", name, truncate_utf8(&path, 180)));
+            }
+        }
+    }
+    Some(format!("{}:{}", name, truncate_utf8(val, 180)))
+}
+
+fn clean_json_str(v: Option<&serde_json::Value>, max_bytes: usize) -> String {
+    let raw = match v {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        Some(serde_json::Value::Bool(b)) => b.to_string(),
+        _ => return String::new(),
+    };
+    let s = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.is_empty() || matches!(s.as_str(), "-" | "null" | "None" | "{}" | "[]") {
+        return String::new();
+    }
+    if s.len() > max_bytes {
+        format!("{}...", truncate_utf8(&s, max_bytes))
+    } else {
+        s
+    }
+}
+
+fn short_aws_service(s: &str) -> &str {
+    s.strip_suffix(".amazonaws.com").unwrap_or(s)
+}
+
+fn flatten_json_kv(v: &serde_json::Value, prefix: &str, out: &mut Vec<String>, max_items: usize) {
+    if out.len() >= max_items {
+        return;
+    }
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, val) in map {
+                if out.len() >= max_items {
+                    break;
+                }
+                let key = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{}.{}", prefix, k)
+                };
+                if val.is_object() || val.is_array() {
+                    flatten_json_kv(val, &key, out, max_items);
+                } else {
+                    let cs = clean_json_str(Some(val), 120);
+                    if !cs.is_empty() {
+                        out.push(format!("{}={}", key, cs));
+                    }
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter().take(3) {
+                if out.len() >= max_items {
+                    break;
+                }
+                flatten_json_kv(item, prefix, out, max_items);
+            }
+        }
+        _ => {
+            let cs = clean_json_str(Some(v), 120);
+            if !cs.is_empty() {
+                if prefix.is_empty() {
+                    out.push(cs);
+                } else {
+                    out.push(format!("{}={}", prefix, cs));
+                }
+            }
+        }
+    }
+}
+
+fn canonicalize_json_value(root: &serde_json::Value) -> Option<String> {
+    let mut obj = root.as_object()?;
+    if let Some(serde_json::Value::Object(inner)) = obj.get("result") {
+        if obj.len() <= 4 {
+            obj = inner;
+        }
+    }
+    if let Some(serde_json::Value::Array(recs)) = obj.get("Records") {
+        let mut lines = Vec::new();
+        for r in recs.iter().take(20) {
+            if let Some(c) = canonicalize_json_value(r) {
+                lines.push(c);
+            }
+        }
+        if !lines.is_empty() {
+            return Some(lines.join("\n"));
+        }
+    }
+
+    // 1. MCP tool-call telemetry
+    let is_mcp_rpc = obj.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0")
+        && obj
+            .get("method")
+            .and_then(|v| v.as_str())
+            .map(|m| m.starts_with("tools/") || m.starts_with("resources/") || m.starts_with("prompts/"))
+            .unwrap_or(false);
+    if is_mcp_rpc || obj.contains_key("mcp_server") || (obj.contains_key("tool_name") && (obj.contains_key("agent_id") || obj.contains_key("arguments"))) {
+        let params = obj.get("params").and_then(|v| v.as_object());
+        let server = clean_json_str(obj.get("mcp_server").or_else(|| obj.get("server")).or_else(|| params.and_then(|p| p.get("server"))), 48);
+        let tool = clean_json_str(obj.get("tool_name").or_else(|| obj.get("tool")).or_else(|| params.and_then(|p| p.get("name"))).or_else(|| obj.get("method")), 64);
+        let actor = clean_json_str(obj.get("agent_id").or_else(|| obj.get("actor")), 64);
+        let mut args_out = Vec::new();
+        if let Some(a) = obj.get("arguments").or_else(|| params.and_then(|p| p.get("arguments"))) {
+            flatten_json_kv(a, "", &mut args_out, 8);
+        }
+        let mut parts = vec![format!(
+            "op=mcp:{}:{}",
+            if server.is_empty() { "mcp" } else { &server },
+            if tool.is_empty() { "call" } else { &tool }
+        )];
+        if !actor.is_empty() {
+            parts.push(format!("actor=Agent/{}", actor));
+        }
+        if !args_out.is_empty() {
+            parts.push(format!("args={}", args_out.join(" ")));
+        }
+        return Some(parts.join(" "));
+    }
+
+    // 2. AWS CloudTrail
+    if obj.contains_key("eventSource") && obj.contains_key("eventName") {
+        let svc_raw = clean_json_str(obj.get("eventSource"), 80);
+        let svc = short_aws_service(&svc_raw);
+        let op = clean_json_str(obj.get("eventName"), 80);
+        let full_op = if !svc.is_empty() && !op.is_empty() {
+            format!("{}:{}", svc, op)
+        } else if !op.is_empty() {
+            op
+        } else {
+            "cloud_api".to_string()
+        };
+        let err = clean_json_str(obj.get("errorCode"), 64);
+        let msg = clean_json_str(obj.get("errorMessage"), 180);
+        let status = if err.is_empty() { "Success" } else { "Failure" };
+        let uid = obj.get("userIdentity").and_then(|v| v.as_object());
+        let utype = clean_json_str(uid.and_then(|u| u.get("type")), 32);
+        let mut uname = clean_json_str(
+            uid.and_then(|u| u.get("userName").or_else(|| u.get("arn")).or_else(|| u.get("principalId"))),
+            96,
+        );
+        if uname.contains("arn:aws:") {
+            if let Some(last) = uname.rsplit(':').next() {
+                uname = last.to_string();
+            }
+        }
+        let actor = match (utype.is_empty(), uname.is_empty()) {
+            (false, false) => format!("{}/{}", utype, uname),
+            (false, true) => utype,
+            (true, false) => uname,
+            (true, true) => String::new(),
+        };
+        let mfa = uid
+            .and_then(|u| u.get("sessionContext"))
+            .and_then(|s| s.get("attributes"))
+            .and_then(|a| a.get("mfaAuthenticated"))
+            .and_then(|v| v.as_str())
+            .map(|s| if s.eq_ignore_ascii_case("true") { "1" } else { "0" })
+            .unwrap_or("0");
+        let ip = clean_json_str(obj.get("sourceIPAddress"), 48);
+        let ua = clean_json_str(obj.get("userAgent"), 100);
+        let mut req_kv = Vec::new();
+        if let Some(rp) = obj.get("requestParameters") {
+            flatten_json_kv(rp, "", &mut req_kv, 8);
+        }
+        let mut parts = vec![format!("op={}", full_op), format!("status={}", status)];
+        if !err.is_empty() {
+            parts.push(format!("err={}", err));
+        }
+        if !actor.is_empty() {
+            parts.push(format!("actor={}", actor));
+        }
+        parts.push(format!("mfa={}", mfa));
+        if !ip.is_empty() {
+            parts.push(format!("ip={}", ip));
+        }
+        if !ua.is_empty() {
+            parts.push(format!("ua={}", ua));
+        }
+        if !req_kv.is_empty() {
+            parts.push(format!("req={}", req_kv.join(" ")));
+        }
+        if !msg.is_empty() {
+            parts.push(format!("msg={}", msg));
+        }
+        return Some(parts.join(" "));
+    }
+
+    // 3. Kubernetes Audit
+    if obj.contains_key("verb") && (obj.contains_key("objectRef") || obj.contains_key("requestURI")) {
+        let verb = clean_json_str(obj.get("verb"), 32);
+        let oref = obj.get("objectRef").and_then(|v| v.as_object());
+        let res = clean_json_str(oref.and_then(|r| r.get("resource")), 48);
+        let sub = clean_json_str(oref.and_then(|r| r.get("subresource")), 32);
+        let res_full = if !sub.is_empty() {
+            format!("{}/{}", res, sub)
+        } else {
+            res
+        };
+        let ns = clean_json_str(oref.and_then(|r| r.get("namespace")), 48);
+        let name = clean_json_str(oref.and_then(|r| r.get("name")), 64);
+        let actor = clean_json_str(obj.get("user").and_then(|u| u.get("username")), 80);
+        let code = clean_json_str(obj.get("responseStatus").and_then(|r| r.get("code")), 16);
+        let mut parts = vec![format!("op=k8s:{}:{}", verb, res_full)];
+        if !ns.is_empty() {
+            parts.push(format!("ns={}", ns));
+        }
+        if !name.is_empty() {
+            parts.push(format!("target={}", name));
+        }
+        if !code.is_empty() {
+            parts.push(format!("status={}", code));
+        }
+        if !actor.is_empty() {
+            parts.push(format!("actor={}", actor));
+        }
+        return Some(parts.join(" "));
+    }
+
+    // 4. Tetragon eBPF
+    for key in ["process_exec", "process_kprobe", "process_exit", "process_connect"] {
+        if let Some(payload) = obj.get(key).and_then(|v| v.as_object()) {
+            let proc = payload.get("process").and_then(|v| v.as_object());
+            let bin = clean_json_str(proc.and_then(|p| p.get("binary")), 120);
+            let cmd = clean_json_str(proc.and_then(|p| p.get("arguments")), 280);
+            let parent = clean_json_str(payload.get("parent").and_then(|p| p.get("binary")), 96);
+            let pod = clean_json_str(proc.and_then(|p| p.get("pod")).and_then(|p| p.get("name")), 64);
+            let mut parts = vec![format!("op={}", key)];
+            if !bin.is_empty() {
+                parts.push(format!("bin={}", bin));
+            }
+            if !cmd.is_empty() {
+                parts.push(format!("cmd={}", cmd));
+            }
+            if !parent.is_empty() {
+                parts.push(format!("parent={}", parent));
+            }
+            if !pod.is_empty() {
+                parts.push(format!("pod={}", pod));
+            }
+            return Some(parts.join(" "));
+        }
+    }
+
+    // 5. NetFlow JSON
+    if obj.contains_key("bytes_in") && obj.contains_key("bytes_out") && (obj.contains_key("dst_port") || obj.contains_key("protocol") || obj.contains_key("proto")) {
+        let proto = clean_json_str(obj.get("protocol").or_else(|| obj.get("proto")), 16).to_ascii_lowercase();
+        let sport = obj.get("src_port").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
+        let dport = obj.get("dst_port").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
+        let b_in = obj.get("bytes_in").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
+        let b_out = obj.get("bytes_out").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
+        let dur = obj.get("flow_duration_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let flags = clean_json_str(obj.get("tcp_flags"), 16);
+        let sp_b = if sport == 0 {
+            "zero"
+        } else if sport < 1024 {
+            "wellknown"
+        } else if sport < 49152 {
+            "reg"
+        } else {
+            "eph"
+        };
+        let dur_b = if dur <= 1.0 {
+            "instant"
+        } else if dur < 100.0 {
+            "short"
+        } else if dur < 5000.0 {
+            "med"
+        } else {
+            "long"
+        };
+        let tot = b_in + b_out;
+        let size_b = if tot == 0 {
+            "zero"
+        } else if tot < 128 {
+            "tiny"
+        } else if tot < 1024 {
+            "small"
+        } else if tot < 16384 {
+            "med"
+        } else {
+            "large"
+        };
+        let dir_b = if b_out > 0 && b_in == 0 {
+            "out_only"
+        } else if b_in > 0 && b_out == 0 {
+            "in_only"
+        } else if (b_in - b_out).abs() <= 64.max(tot / 4) {
+            "sym"
+        } else if b_out > b_in {
+            "out_heavy"
+        } else {
+            "in_heavy"
+        };
+        let mut parts = vec!["op=netflow".to_string()];
+        let utype = clean_json_str(obj.get("unit_type"), 24);
+        if !utype.is_empty() {
+            parts.push(format!("scope={}", utype));
+        }
+        if let Some(fan) = obj.get("distinct_dst").and_then(|v| v.as_i64()) {
+            parts.push(format!("fanout={}", fan));
+        }
+        if let Some(uf) = obj.get("unit_flows").and_then(|v| v.as_i64()) {
+            parts.push(format!("uflows={}", uf));
+        }
+        if let Some(pd) = obj.get("distinct_dports").and_then(|v| v.as_i64()) {
+            parts.push(format!("pdiv={}", pd));
+        }
+        parts.push(format!("proto={}", if proto.is_empty() { "unk" } else { &proto }));
+        parts.push(format!("sp={}", sp_b));
+        parts.push(format!("dp={}", dport));
+        parts.push(format!("flags={}", if flags.is_empty() { "none" } else { &flags }));
+        parts.push(format!("size={}", size_b));
+        parts.push(format!("dir={}", dir_b));
+        parts.push(format!("bin={}", b_in));
+        parts.push(format!("bout={}", b_out));
+        if let Some(pin) = obj.get("pkts_in").and_then(|v| v.as_f64()) {
+            parts.push(format!("pin={}", pin as i64));
+        }
+        if let Some(pout) = obj.get("pkts_out").and_then(|v| v.as_f64()) {
+            parts.push(format!("pout={}", pout as i64));
+        }
+        parts.push(format!("dur={}", dur_b));
+        return Some(parts.join(" "));
+    }
+
+    // 6. Sysmon / Linux host process JSON (Image / CommandLine / ParentImage / Target*)
+    if ["Image", "CommandLine", "ParentImage", "TargetImage", "TargetFilename", "TargetObject", "QueryName"]
+        .iter()
+        .any(|k| obj.contains_key(*k))
+    {
+        let eid = clean_json_str(obj.get("EventID").or_else(|| obj.get("event_id")), 16);
+        let op = if obj.contains_key("QueryName") {
+            "dns_query"
+        } else if obj.contains_key("TargetObject") {
+            "registry_set"
+        } else if obj.contains_key("TargetFilename") && !obj.contains_key("CommandLine") {
+            "file_create"
+        } else {
+            "process_exec"
+        };
+        let user = clean_json_str(obj.get("User").or_else(|| obj.get("SubjectUserName")), 64);
+        let bin = clean_json_str(
+            obj.get("Image").or_else(|| obj.get("SourceImage")).or_else(|| obj.get("NewProcessName")),
+            140,
+        );
+        let cmd = clean_json_str(obj.get("CommandLine"), 280);
+        let parent = clean_json_str(obj.get("ParentImage").or_else(|| obj.get("ParentProcessName")), 120);
+        let target = clean_json_str(
+            obj.get("TargetImage")
+                .or_else(|| obj.get("TargetFilename"))
+                .or_else(|| obj.get("TargetObject"))
+                .or_else(|| obj.get("QueryName")),
+            160,
+        );
+        let mut parts = vec![format!("op={}", op)];
+        if !eid.is_empty() {
+            parts.push(format!("eid={}", eid));
+        }
+        if !user.is_empty() {
+            parts.push(format!("user={}", user));
+        }
+        if !bin.is_empty() {
+            parts.push(format!("bin={}", bin));
+        }
+        if !cmd.is_empty() {
+            parts.push(format!("cmd={}", cmd));
+        }
+        if !parent.is_empty() {
+            parts.push(format!("parent={}", parent));
+        }
+        if !target.is_empty() {
+            parts.push(format!("target={}", target));
+        }
+        return Some(parts.join(" "));
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql_guard::head_tail_utf8;
+
+    #[test]
+    fn utf8_truncation_never_panics_on_multibyte_boundaries() {
+        // Multi-byte chars (2-byte 'é', 3-byte '中', 4-byte '🥷') straddling bytes 80, 1024, and 4096
+        for (ch, width) in [("é", 2usize), ("中", 3usize), ("🥷", 4usize)] {
+            for limit in [80usize, 1024usize, 4096usize] {
+                for offset in 0..width {
+                    let prefix_len = limit.saturating_sub(offset);
+                    let s = format!("{}{}{}tail_payload", "a".repeat(prefix_len), ch, "b".repeat(64));
+                    let t = truncate_utf8(&s, limit);
+                    assert!(t.len() <= limit);
+                    assert!(std::str::from_utf8(t.as_bytes()).is_ok());
+
+                    let ht = head_tail_utf8(&s, limit);
+                    assert!(ht.len() <= limit);
+                    assert!(std::str::from_utf8(ht.as_bytes()).is_ok());
+                }
+            }
+        }
+        // Padding past 4096 bytes must still preserve trailing SQLi payload in head_tail_utf8
+        let padded = format!("{}' UNION SELECT password FROM users--", "A".repeat(5000));
+        let ht = head_tail_utf8(&padded, 4096);
+        assert!(ht.contains("UNION SELECT password FROM users--"));
+
+        // Target extraction with multi-byte path straddling byte 80 must not panic
+        let det = CompiledDetectors::new();
+        let path_mb = format!("method=GET path=/{}🥷rest", "a".repeat(78));
+        let tgt = det.extract_target(&path_mb, "http_waf", None);
+        assert!(tgt.starts_with("route:/"));
+    }
+
+    #[test]
+    fn cmdi_query_params_allowed_and_sensitive_dotfiles_blocked() {
+        let det = CompiledDetectors::new();
+
+        // Ordinary URL query params (&id=, &cat=, &sh=, &dir=) must NEVER trigger CMDi auto-block
+        for benign in [
+            "GET /product?colour=red&id=42 HTTP/1.1",
+            "GET /shop?sort=asc&cat=books&page=2 HTTP/1.1",
+            "GET /search?x=1&sh=true&nc=0 HTTP/1.1",
+            "GET /files?view=grid&dir=asc HTTP/1.1",
+        ] {
+            let canon = det.canonicalize(benign);
+            let (_, hit, ev, _) = det.check_syntax(benign, &canon, "http_waf", false);
+            assert!(!hit, "False positive on benign URL `{}`: {}", benign, ev);
+        }
+
+        // Real CMDi chains and sensitive secret dotfiles must trigger auto-block
+        for attack in [
+            "GET /ping?host=127.0.0.1;id HTTP/1.1",
+            "GET /ping?host=127.0.0.1&&whoami HTTP/1.1",
+            "GET /ping?host=127.0.0.1|cat+/etc/passwd HTTP/1.1",
+            "GET /ping?host=$(id) HTTP/1.1",
+            "GET /.env HTTP/1.1",
+            "GET /.env.production HTTP/1.1",
+            "GET /.git/config HTTP/1.1",
+            "GET /.aws/credentials HTTP/1.1",
+            "GET /wp-config.php.bak HTTP/1.1",
+        ] {
+            let canon = det.canonicalize(attack);
+            let (_, hit, _, _) = det.check_syntax(attack, &canon, "http_waf", false);
+            assert!(hit, "Missed attack URL: {}", attack);
+        }
+    }
+
+    #[test]
+    fn canonicalize_json_and_http_parity_with_python() {
+        let det = CompiledDetectors::new();
+
+        let host_json = r#"{"Image":"/bin/bash","CommandLine":"echo -n \"Hello World\""}"#;
+        let c_host = det.canonicalize(host_json);
+        assert!(c_host.starts_with("op=process_exec bin=/bin/bash cmd=echo -n"), "got: {}", c_host);
+        assert_eq!(det.detect_surface(&c_host, "auto"), "host_ebpf");
+
+        let ct_json = r#"{"eventSource":"cloudtrail.amazonaws.com","eventName":"DeleteTrail","userIdentity":{"type":"IAMUser","userName":"mallory"},"sourceIPAddress":"198.51.100.1"}"#;
+        let c_ct = det.canonicalize(ct_json);
+        assert!(c_ct.starts_with("op=cloudtrail:DeleteTrail status=Success"), "got: {}", c_ct);
+        assert_eq!(det.detect_surface(&c_ct, "auto"), "cloud_iam");
+        assert!(det.cloud_tamper_re.is_match(&c_ct));
+
+        let nf_json = r#"{"protocol":"tcp","src_port":51234,"dst_port":443,"bytes_in":1200,"bytes_out":400,"tcp_flags":"PA","flow_duration_ms":120}"#;
+        let c_nf = det.canonicalize(nf_json);
+        assert!(c_nf.starts_with("op=netflow proto=tcp sp=eph dp=443"), "got: {}", c_nf);
+
+        let http_noisy = "GET /assets/logo.png HTTP/1.1\nHost: shop.example.com\nAccept: image/png\nSec-Fetch-Dest: image\nCookie: sessionid=abc123; _ga=GA1.2.3\nReferer: https://shop.example.com/\nUser-Agent: Mozilla/5.0";
+        let c_http = det.canonicalize(http_noisy);
+        assert!(!c_http.contains("Sec-Fetch-Dest"), "got: {}", c_http);
+        assert!(!c_http.contains("sessionid="), "got: {}", c_http);
+        assert!(!c_http.contains("Host:"), "got: {}", c_http);
+    }
 }

@@ -35,3 +35,5 @@ jobs:
         run: pytest -v tests/test_sidecar.py
       - name: Run SQL-in-text regression eval
         run: python evals/sql_in_text.py --mode syntax --strict
+      - name: Run web, Envoy UTF-8, and dotfile regression eval
+        run: python evals/web_and_envoy.py --mode syntax --strict

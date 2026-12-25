@@ -4,9 +4,9 @@
 
 Alderson is a self-hosted streaming telemetry classifier and Envoy authorization sidecar written in Rust. It runs on CPU through ONNX Runtime, so it needs no GPU or PyTorch install.
 
-On the [SOCBench Detection](https://socbench.org) benchmark, Alderson reaches 99.6% balanced accuracy, defined as (TPR + TNR) / 2. It flags none of the benign SOCBench units. Across live multi-surface traffic, it reaches 91.4% balanced accuracy. Its false positive rate on benign entities stays at 0%.
+On the [SOCBench Detection](https://socbench.org) NetFlow split benchmark, the Alderson encoder reaches 99.6% balanced accuracy, defined as (TPR + TNR) / 2, with 0% false positives on benign units. The shipped multi-surface ONNX bundle focuses on HTTP/WAF, Cloud/IAM, and Host/OS telemetry rather than NetFlow, where it reaches 91.4% balanced accuracy across live multi-surface traffic. See [evals/SOCBENCH.md](./evals/SOCBENCH.md) for the exact SOCBench methodology and scope distinction.
 
-Single requests finish in 1.61 ms at p50 on CPU. With multi-worker CPU execution, `aldersond` sustains 2,189 events per second. The stripped Rust binary is 7.9 MB. Each tracked entity takes 2 KB of memory.
+Single requests finish in 1.61 ms at p50 on an Apple M5 Pro CPU. With multi-worker CPU execution, `aldersond` sustains 2,189 events per second. The stripped Rust binary is 7.9 MB. Each tracked entity takes 2 KB of memory.
 
 Alderson connects to Envoy over v3 gRPC or HTTP external authorization. It exports OCSF v1.x Detection Findings and Prometheus metrics.
 
@@ -16,20 +16,23 @@ Alderson connects to Envoy over v3 gRPC or HTTP external authorization. It expor
 
 ### Classification quality
 
-Evaluations below use the shipped CPU ONNX runtime (`encoder.onnx` and `state_step.onnx`).
+The multi-surface rows below evaluate the shipped CPU ONNX bundle (`encoder.onnx` and `state_step.onnx`). The SOCBench rows evaluate a NetFlow split checkpoint of the same encoder architecture trained on disjoint SOCBench units; full protocols, canonical schema, and non-neural baselines are published in [evals/SOCBENCH.md](./evals/SOCBENCH.md).
 
 | Benchmark / Surface | Balanced Accuracy | TPR | TNR | FPR |
 |---|---:|---:|---:|---:|
-| SOCBench Detection (1,205 units) | 99.6% | 99.2% | 100.0% | 0.00% |
-| HTTP / WAF live stream | 100.0% | 100.0% | 100.0% | 0.00% |
-| HTTP / WAF held-out traffic | 92.0% | 84.0% | 100.0% | 0.00% |
-| Host / OS live stream | 91.0% | 82.0% | 100.0% | 0.00% |
-| Cloud / IAM live stream | 82.5% | 65.0% | 100.0% | 0.00% |
-| Multi-surface aggregate (385 entities) | 91.4% | 82.9% | 100.0% | 0.00% |
+| SOCBench Detection Protocol A (1,205 NetFlow units, split-trained) | 99.6% | 99.2% | 100.0% | 0.00% |
+| SOCBench Detection Protocol B (1,079 unseen-capture OOD units) | 75.3% | 50.6% | 100.0% | 0.00% |
+| HTTP / WAF live stream (shipped ONNX bundle) | 100.0% | 100.0% | 100.0% | 0.00% |
+| HTTP / WAF held-out traffic (shipped ONNX bundle) | 92.0% | 84.0% | 100.0% | 0.00% |
+| Host / OS live stream (shipped ONNX bundle) | 91.0% | 82.0% | 100.0% | 0.00% |
+| Cloud / IAM live stream (shipped ONNX bundle) | 82.5% | 65.0% | 100.0% | 0.00% |
+| Multi-surface aggregate (385 entities, shipped ONNX bundle) | 91.4% | 82.9% | 100.0% | 0.00% |
 
 In single-event auto-block checks, Alderson produced zero false positives across 21,645 held-out HTTP requests. It also produced zero false positives across 10,000 held-out Cloud audit events.
 
 ### CPU throughput and latency
+
+Measured on an Apple M5 Pro CPU using `aldersond --bench`:
 
 | Profile | Precision | End-to-End p50 | End-to-End p99 | Throughput |
 |---|---|---:|---:|---:|
@@ -186,33 +189,44 @@ sidecar.save_snapshot("state.snapshot.safetensors")
 
 ## Evals
 
-The `evals/sql_in_text.py` suite checks SQL-in-text false positives, SQL injection recall, prose-smuggling resistance, and multi-turn state taint. It contains 120 labeled test cases plus a multi-turn sequence on one actor.
+The `evals/` directory ships reproducible evaluation suites covering SQL-in-text false positives, Envoy UTF-8 safety, exposed-file and query-parameter regressions, visitor behavior, CloudTrail tampering, and SOCBench Detection methodology.
 
-Run the deterministic verifier gate without model weights:
+Run the deterministic verifier gates without model weights:
 
 ```bash
 python evals/sql_in_text.py --mode syntax --strict
+python evals/web_and_envoy.py --mode syntax --strict
 ```
 
 Run the full Python ONNX sidecar against a downloaded bundle:
 
 ```bash
 python evals/sql_in_text.py --mode python --bundle ./models/alderson/onnx --strict
+python evals/web_and_envoy.py --mode python --bundle ./models/alderson/onnx --strict
 ```
 
-Run the same suite over HTTP against a live `aldersond` server:
+Run both suites over HTTP (including live `/v1/envoy/ext_authz` UTF-8 boundary tests) against a running `aldersond` server:
 
 ```bash
 python evals/sql_in_text.py --mode http --url http://127.0.0.1:8080 --strict
+python evals/web_and_envoy.py --mode http --url http://127.0.0.1:8080 --strict
+```
+
+Reproduce SOCBench unit splits, flow-count baselines, or ONNX scoring using [evals/SOCBENCH.md](./evals/SOCBENCH.md) and `evals/socbench_eval.py`:
+
+```bash
+python evals/socbench_eval.py --parquet /path/to/benchmark-v0.parquet --mode heuristic --protocol A
 ```
 
 ## Containers
 
-The Rust container in `deploy/Dockerfile.rust` packages `aldersond`, ONNX Runtime, and the model bundle into roughly 70 MB. The Python ONNX container in `deploy/Dockerfile.onnx` builds to roughly 150 MB with no PyTorch or Transformers.
+The Rust runtime image in `deploy/Dockerfile.rust` packages `aldersond` and ONNX Runtime in roughly 61 MB. Mounting or bundling the ONNX weights adds roughly 39 MB for a combined footprint near 100 MB. The Python ONNX container in `deploy/Dockerfile.onnx` builds to roughly 150 MB with no PyTorch or Transformers.
 
 ## Security
 
 Model bundles ship as ONNX and SafeTensors files with no pickle artifacts. The sidecar verifies SHA-256 checksums on startup. Bearer tokens, JWTs, API keys, SSNs, and payment card numbers are redacted before scoring or alert output. Entity state, calibration tables, and feedback counters stay isolated per tenant.
+
+Keep the sidecar HTTP and gRPC ports on a private network because `aldersond` does not implement built-in endpoint authentication. Envoy external authorization runs before your upstream responds, so keep separate rate limits on login routes and size the Envoy `timeout` and worker count for your peak traffic.
 
 See [SECURITY.md](./SECURITY.md) to report a vulnerability.
 

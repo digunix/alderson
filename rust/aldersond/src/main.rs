@@ -23,6 +23,7 @@ use serde::Deserialize;
 use crate::engine::{resolve_default_ort_dylib, AldersonSidecar, ScoreEventRequest};
 use crate::envoy_grpc::EnvoyAuthzService;
 use crate::hooks::{HookConfig, HookDispatcher, HookKind, PayloadFormat};
+use crate::sql_guard::head_tail_utf8;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -188,10 +189,16 @@ async fn envoy_http_authz(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("default")
         .to_string();
+    let ct_hdr = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| format!("Content-Type: {}\n", v))
+        .unwrap_or_default();
     let raw = if body.is_empty() {
         format!("{} {} HTTP/1.1", method, uri)
     } else {
-        format!("{} {} HTTP/1.1\n{}", method, uri, &body[..body.len().min(1024)])
+        let safe_body = head_tail_utf8(&body, 4096);
+        format!("{} {} HTTP/1.1\n{}\n{}", method, uri, ct_hdr, safe_body)
     };
     let req = ScoreEventRequest {
         raw,

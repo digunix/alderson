@@ -15,7 +15,9 @@ from alderson.syntax_verifier import is_sql_in_prose_context, verify_http_syntax
 CONTEXT_FEATURE_DIM = 40
 
 _PRIV_OR_SECRET_RE = re.compile(
-    r"(?i)(?:secretsmanager:|kms:|sts:AssumeRole|iam:(?:Create|Attach|Put|Add|Update|PassRole|Consent)|"
+    r"(?i)(?:secretsmanager:|kms:(?:Decrypt|ScheduleKeyDeletion|DisableKey)|sts:AssumeRole|iam:(?:Create|Attach|Put|Add|Update|PassRole|Consent)|"
+    r"cloudtrail:(?:DeleteTrail|StopLogging|UpdateTrail|PutEventSelectors)|guardduty:(?:DeleteDetector|DisassociateFromMasterAccount|UpdateDetector)|"
+    r"config:(?:StopConfigurationRecorder|DeleteConfigurationRecorder)|"
     r"keyvault|SecretGet|SecretList|AddServicePrincipalCredentials|exec_shell|chmod\s+\+x|sudo\b|"
     r"/etc/shadow|lsass|mimikatz|export_db|dump_secrets|grant_role|modify_policy)"
 )
@@ -321,3 +323,10 @@ class OnlineBaselineTracker:
         vec[39] = 1.0 if meta.mcp_schema_or_priv_drift else 0.0
 
         return vec, dt_sec
+
+    def recent_denied_1m(self, entity_id: str, ts: float) -> int:
+        ent = self._entities.get(entity_id)
+        if ent is None:
+            return 0
+        cutoff_1m = ts - 60.0
+        return sum(1 for t_ev, _, _, er, _ in ent.win_events if er and t_ev >= cutoff_1m)
