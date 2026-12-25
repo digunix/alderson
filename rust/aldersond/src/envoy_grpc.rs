@@ -12,6 +12,7 @@ use tonic::codegen::{http, Body, StdError};
 use tonic::{Request, Response, Status};
 
 use crate::engine::{AldersonSidecar, ScoreEventRequest};
+use crate::sql_guard::head_tail_utf8;
 
 #[derive(Clone, PartialEq, Message)]
 pub struct SocketAddress {
@@ -171,10 +172,16 @@ impl EnvoyAuthzService {
         } else {
             http_req.path
         };
+        let ct_hdr = http_req
+            .headers
+            .get("content-type")
+            .map(|v| format!("Content-Type: {}\n", v))
+            .unwrap_or_default();
         let raw_log = if http_req.body.is_empty() {
             format!("{} {} HTTP/1.1", method, path)
         } else {
-            format!("{} {} HTTP/1.1\n{}", method, path, &http_req.body[..http_req.body.len().min(1024)])
+            let safe_body = head_tail_utf8(&http_req.body, 4096);
+            format!("{} {} HTTP/1.1\n{}\n{}", method, path, ct_hdr, safe_body)
         };
 
         let score_req = ScoreEventRequest {

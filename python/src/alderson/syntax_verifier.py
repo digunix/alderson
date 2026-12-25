@@ -728,7 +728,7 @@ def _check_cmdi_ast(text: str) -> str | None:
 # 4. RFC-3986 Path Traversal, LFI, Overlong UTF-8 & Padding Evasion
 # ---------------------------------------------------------------------------
 _SENSITIVE_LFI_RE = re.compile(
-    r"(?i)(?:/etc/(?:passwd|shadow|hosts|issue)|/proc/self/|/windows/(?:win\.ini|system32)|\\windows\\win\.ini|boot\.ini|web\.config|\.htpasswd|\.git/(?:config|HEAD)|\.ssh/(?:id_rsa|authorized_keys)|wp-config\.php|file://|php://(?:filter|input|expect)|expect://|phar://|zip://)"
+    r"(?i)(?:/etc/(?:passwd|shadow|hosts|issue)|/proc/self/|/windows/(?:win\.ini|system32)|\\windows\\win\.ini|boot\.ini|web\.config|(?:/|^)\.env(?:\.[a-z0-9_-]+)?(?:\b|$)|\.htpasswd|\.git/(?:config|HEAD)|\.aws/credentials|\.ssh/(?:id_rsa|authorized_keys)|wp-config\.php(?:\.bak)?|file://|php://(?:filter|input|expect)|expect://|phar://|zip://)"
 )
 _PARAM_TRAVERSAL_RE = re.compile(r"(?i)(?:\.\./|\.\.\\|%2e%2e|%252e%252e|\.\.%2f|\.\.%5c)")
 _BAD_UTF8_LFI_RE = re.compile(r"(?i)<bad_utf8>.*?(?:etc|passwd|shadow|win\.ini|boot\.ini|proc|windows)")

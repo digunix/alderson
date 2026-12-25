@@ -57,6 +57,10 @@ _READONLY_METADATA_OP_RE = re.compile(
     r"(?i)op=(?:sts:GetCallerIdentity|iam:ListRoles|iam:GetRole|s3:ListBuckets|ec2:DescribeInstances|"
     r"kms:ListKeys|keyvault:SecretList|vault:list|healthcheck)"
 )
+_CLOUD_AUDIT_TAMPER_RE = re.compile(
+    r"(?i)\bop=(?:cloudtrail:(?:DeleteTrail|StopLogging)|guardduty:(?:DeleteDetector|DisassociateFromMasterAccount)|"
+    r"config:(?:StopConfigurationRecorder|DeleteConfigurationRecorder))\b"
+)
 
 
 @dataclass
@@ -780,6 +784,17 @@ class AldersonSidecar:
         p_gate_direct = max(self.cfg.alpha_entity * 10.0, 0.015, min_p_stratum * 1.05)
         p_gate_persist = max(self.cfg.alpha_entity * 15.0, 0.02, min_p_stratum * 1.05)
 
+        is_cloud_audit_tamper = (
+            surface == "cloud_iam"
+            and "status=Failure" not in canon
+            and bool(_CLOUD_AUDIT_TAMPER_RE.search(canon))
+        )
+        is_http_auth_bruteforce = (
+            surface == "http_waf"
+            and meta.http_status in (401, 403)
+            and t_ctx.baseline_tracker.recent_denied_1m(meta.entity_id, meta.ts) >= 10
+        )
+
         if risk_dec.tier == AlertTier.ALLOWLISTED:
             tier = AlertTier.ALLOWLISTED
         elif in_shadow:
@@ -790,6 +805,8 @@ class AldersonSidecar:
             tier = AlertTier.AUTO_BLOCK
         elif (
             dist_fanin_alert
+            or is_cloud_audit_tamper
+            or is_http_auth_bruteforce
             or risk_dec.tier == AlertTier.INCIDENT_PAGE
             or (allow_direct_page and strong_direct_page and (not t_ctx.shadow_fitted or p_val <= p_gate_direct))
             or (allow_persistent_page and persistent_page and (not t_ctx.shadow_fitted or p_val <= p_gate_persist))

@@ -508,7 +508,7 @@ fn collect_json_strings(val: &serde_json::Value, key: &str, out: &mut Vec<(Strin
     }
 }
 
-fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+pub fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     if idx >= s.len() {
         return s.len();
     }
@@ -518,7 +518,7 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
-fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+pub fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
     if idx >= s.len() {
         return s.len();
     }
@@ -526,6 +526,32 @@ fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
         idx += 1;
     }
     idx
+}
+
+/// Truncate `s` to at most `max_bytes` bytes without splitting a multi-byte UTF-8 character.
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    &s[..floor_char_boundary(s, max_bytes)]
+}
+
+/// Keep up to `max_bytes` UTF-8-safe bytes using head+tail slicing when `s` exceeds `max_bytes`
+/// so multi-byte characters never panic and long padding cannot hide trailing exploit payloads.
+pub fn head_tail_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    if max_bytes < 16 {
+        return truncate_utf8(s, max_bytes).to_string();
+    }
+    let sep = " ... ";
+    let budget = max_bytes - sep.len();
+    let head_len = budget / 2;
+    let tail_len = budget - head_len;
+    let head_end = floor_char_boundary(s, head_len);
+    let tail_start = ceil_char_boundary(s, s.len().saturating_sub(tail_len));
+    if head_end >= tail_start {
+        return s.to_string();
+    }
+    format!("{}{}{}", &s[..head_end], sep, &s[tail_start..])
 }
 
 #[cfg(test)]
